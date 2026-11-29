@@ -31,6 +31,7 @@ import numpy as np
 from .ctc.model import CtcModel
 from .ctc.runtime import release_memory
 from .ctc.wake import LEAD, WakeConfig, WakeVerifier
+from .timing import timed_lock
 from .wake_ratio import RatioVerdict, WakeRatio
 
 _LOGGER = logging.getLogger(__name__)
@@ -162,7 +163,7 @@ class CtcWake:
         ratio = self._ratios.get(wake_id)
         if ratio is None:
             return None
-        async with self._lock:
+        async with timed_lock(self._lock, "Parakeet second opinion"):
             return await asyncio.to_thread(_released, ratio.judge, rejected_by, pcm)
 
     async def place(
@@ -177,7 +178,7 @@ class CtcWake:
         """
         placer = self._placers[wake_id]
         wake = self.wake_words[wake_id]
-        async with self._lock:
+        async with timed_lock(self._lock, "Parakeet boundary placement"):
             return await asyncio.to_thread(
                 _released, self._place, placer, wake, pcm, wake_start, kaldi_end
             )

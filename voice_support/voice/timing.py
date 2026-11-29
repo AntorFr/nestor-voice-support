@@ -1,0 +1,34 @@
+"""Per-satellite timings for wake word verification."""
+
+import asyncio
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+import logging
+import time
+
+_LOGGER = logging.getLogger(__name__)
+satellite_id: ContextVar[str] = ContextVar("satellite_id", default="unknown satellite")
+
+
+@contextmanager
+def measure(stage: str) -> Iterator[None]:
+    if not _LOGGER.isEnabledFor(logging.DEBUG):
+        yield
+        return
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        _LOGGER.debug("%s: %s (%.0f ms)", satellite_id.get(), stage, (time.monotonic() - started) * 1000)
+
+
+@asynccontextmanager
+async def timed_lock(lock: asyncio.Lock, model: str) -> AsyncIterator[None]:
+    with measure(f"waiting for {model}"):
+        await lock.acquire()
+    try:
+        with measure(model):
+            yield
+    finally:
+        lock.release()

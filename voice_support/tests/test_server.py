@@ -11,7 +11,7 @@ from aiohttp.test_utils import TestServer
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from voice import vad  # noqa: E402
+from voice import timing, vad  # noqa: E402
 from voice.protocol import (  # noqa: E402
     API_VERSION,
     RunStart,
@@ -173,6 +173,47 @@ def test_a_confusable_rejection_names_what_was_heard(caplog):
 
     assert events[0]["wake_word_output"]["reason"] == "confusable"
     assert "okay nabu: rejected (confusable: 'naruto')" in caplog.text
+
+
+async def test_overlapping_verifications_identify_each_satellite(caplog):
+    lock = asyncio.Lock()
+    first_started = asyncio.Event()
+    second_started = asyncio.Event()
+
+    class WaitingVerifier(FakeVerifier):
+        async def verify(self, request, pcm_data, final):
+            if request.satellite_id == "storm":
+                second_started.set()
+            async with timing.timed_lock(lock, "test decoder"):
+                if request.satellite_id == "living_room":
+                    first_started.set()
+                    await asyncio.Event().wait()
+                return Verdict(accepted=True)
+
+    async def start(ws, satellite):
+        request = RunStart(
+            satellite_id=satellite, wake_word_phrase="okay nabu", wake_word_audio_ms=WAKE_MS
+        )
+        await ws.send_json(request.to_json())
+        await ws.send_bytes(pcm(WAKE_MS))
+
+    caplog.set_level("DEBUG", logger="voice")
+    app = build_app(WaitingVerifier([]), "Voice", "0.1.0")
+    async with TestServer(app) as server, ClientSession() as session:
+        async with session.ws_connect(server.make_url("/run")) as first:
+            await start(first, "living_room")
+            await asyncio.wait_for(first_started.wait(), 2)
+            async with session.ws_connect(server.make_url("/run")) as second:
+                await start(second, "storm")
+                await asyncio.wait_for(second_started.wait(), 2)
+                await first.close()
+                assert (await second.receive_json(timeout=2))["type"] == "wake-word-end"
+
+    assert "living_room: okay nabu: run ended before verdict" in caplog.text
+    assert "storm: okay nabu: accepted" in caplog.text
+    assert "storm: waiting for test decoder" in caplog.text
+    assert "storm: test decoder" in caplog.text
+    assert "living_room: waiting for wake word audio" in caplog.text
 
 
 def test_more_audio_is_waited_for_rather_than_asked_for():
