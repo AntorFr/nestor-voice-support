@@ -213,6 +213,7 @@ async def test_overlapping_verifications_identify_each_satellite(caplog):
     assert "storm: okay nabu: accepted" in caplog.text
     assert "storm: waiting for test decoder" in caplog.text
     assert "storm: test decoder" in caplog.text
+    assert "living_room: test decoder interrupted" in caplog.text
     assert "living_room: waiting for wake word audio" in caplog.text
 
 

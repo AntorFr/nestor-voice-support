@@ -17,10 +17,18 @@ def measure(stage: str) -> Iterator[None]:
         yield
         return
     started = time.monotonic()
+    finished = False
     try:
         yield
+        finished = True
     finally:
-        _LOGGER.debug("%s: %s (%.0f ms)", satellite_id.get(), stage, (time.monotonic() - started) * 1000)
+        _LOGGER.debug(
+            "%s: %s%s (%.0f ms)",
+            satellite_id.get(),
+            stage,
+            "" if finished else " interrupted",
+            (time.monotonic() - started) * 1000,
+        )
 
 
 @asynccontextmanager
