@@ -17,6 +17,9 @@ finished talking from the audio alone, on a budget; this app has more to work
 with, and is better at hearing quiet voices and children, so commands are less
 often cut off mid-sentence or left waiting.
 
+When more than one satellite hears you, the one that heard you best answers
+and the others go back to sleep, instead of whichever happened to be first.
+
 ## Setup
 
 There is none. Install the app, start it, and Home Assistant will offer to set

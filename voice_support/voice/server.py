@@ -9,7 +9,9 @@ keeps arriving, so the handler does nothing but drain the socket and
 Every failure path accepts the detection -- an unparseable message, a decode
 that raises or overruns -- because wrongly accepting costs one unwanted
 command and wrongly refusing costs a device that no longer answers its name.
-Only a verifier that ran and said no refuses.
+Only a verifier that ran and said no refuses -- or another satellite that
+heard the same wake word better answering it (``arbitration.py``), which
+leaves nobody unanswered.
 """
 
 from __future__ import annotations
@@ -22,7 +24,8 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 
-from . import timing
+from . import arbitration, timing
+from .arbitration import Arbiter
 from .protocol import (
     API_VERSION,
     MAX_RUN_SECONDS,
@@ -55,14 +58,20 @@ VERIFY_TIMEOUT = 5.0
 VERIFIER: web.AppKey[Verifier] = web.AppKey("verifier", Verifier)
 NAME: web.AppKey[str] = web.AppKey("name", str)
 VERSION: web.AppKey[str] = web.AppKey("version", str)
+ARBITER: web.AppKey[Arbiter] = web.AppKey("arbiter", Arbiter)
 
 
-def build_app(verifier: Verifier, name: str, version: str) -> web.Application:
-    """The aiohttp application, with ``verifier`` answering on it."""
+def build_app(
+    verifier: Verifier, name: str, version: str, arbiter: Arbiter | None = None
+) -> web.Application:
+    """The aiohttp application, with ``verifier`` answering on it. Every
+    run shares one ``arbiter``: several satellites hearing one wake word are
+    runs that know nothing of each other."""
     app = web.Application()
     app[VERIFIER] = verifier
     app[NAME] = name
     app[VERSION] = version
+    app[ARBITER] = arbiter if arbiter is not None else Arbiter()
     app.add_routes(
         [
             web.get("/info", _info),
@@ -158,7 +167,7 @@ async def _run(request: web.Request) -> web.WebSocketResponse:
     websocket = web.WebSocketResponse()
     await websocket.prepare(request)
 
-    run = _Run(request.app[VERIFIER], websocket)
+    run = _Run(request.app[VERIFIER], websocket, request.app[ARBITER])
     reader = asyncio.create_task(run.drain(), name="voice-run-read")
     analysis = asyncio.create_task(run.analyse(), name="voice-run-analyse")
 
@@ -178,9 +187,15 @@ async def _run(request: web.Request) -> web.WebSocketResponse:
 class _Run:
     """One interaction: verify the wake word, then find the command's end."""
 
-    def __init__(self, verifier: Verifier, websocket: web.WebSocketResponse) -> None:
+    def __init__(
+        self,
+        verifier: Verifier,
+        websocket: web.WebSocketResponse,
+        arbiter: Arbiter | None = None,
+    ) -> None:
         self.verifier = verifier
         self.websocket = websocket
+        self.arbiter = arbiter if arbiter is not None else Arbiter()
         self.audio = _Audio()
         self.start: RunStart | None = None
         self._started = asyncio.Event()
@@ -279,13 +294,40 @@ class _Run:
 
         satellite = timing.satellite_id.get()
         began = time.monotonic()
-        request = VerifyRequest(
-            wake_word_phrase=phrase,
-            satellite_id=start.satellite_id,
-            wake_word_audio_ms=start.wake_word_audio_ms,
-        )
-        verdict = await self._judge(request)
-        if verdict.accepted:
+        # Other satellites may have heard the same wake word: the one that
+        # heard it best is verified first, and the rest only if it is not
+        # the wake word after all (arbitration.py).
+        key = start.satellite_id or f"run {id(self):x}"
+        utterance = self.arbiter.heard(key, phrase, await self._clarity(start))
+        try:
+            with timing.measure("waiting for its turn"):
+                turn = await self.arbiter.turn(utterance, key)
+            if not turn:
+                await self.send(WakeWordRejected(phrase, utterance.reason()))
+                if self._verifying_since is None:
+                    _LOGGER.info(
+                        "%s: %s: rejected (%s) without a decode (%.0f ms); %s",
+                        satellite,
+                        phrase,
+                        utterance.reason(),
+                        (time.monotonic() - began) * 1000,
+                        utterance.describe(),
+                    )
+                return False
+
+            request = VerifyRequest(
+                wake_word_phrase=phrase,
+                satellite_id=start.satellite_id,
+                wake_word_audio_ms=start.wake_word_audio_ms,
+            )
+            verdict = await self._judge(request)
+            answers = await self.arbiter.verdict(utterance, key, verdict.accepted)
+        finally:
+            self.arbiter.leave(utterance, key)
+
+        if not verdict.accepted:
+            await self.send(WakeWordRejected(phrase, verdict.reason))
+        elif answers:
             await self.send(
                 WakeWordEnd(
                     phrase,
@@ -295,24 +337,41 @@ class _Run:
                 )
             )
         else:
-            await self.send(WakeWordRejected(phrase, verdict.reason))
+            await self.send(WakeWordRejected(phrase, utterance.reason()))
         if self._verifying_since is not None:
             return False
 
         reason = verdict.reason
         if (reason is not None) and (not verdict.accepted) and verdict.confusable:
             reason = f"{reason}: '{verdict.confusable}'"
+        if verdict.accepted and not answers:
+            reason = utterance.reason()
         _LOGGER.info(
             "%s: %s: %s%s (%.0f ms)",
             satellite,
             phrase,
-            "accepted" if verdict.accepted else "rejected",
+            "accepted"
+            if (verdict.accepted and answers)
+            else "accepted, then rejected"
+            if verdict.accepted
+            else "rejected",
             "" if reason is None else f" ({reason})",
             (time.monotonic() - began) * 1000,
         )
         if verdict.detail:
             _LOGGER.debug("%s: %s: %s", satellite, phrase, verdict.detail)
-        return verdict.accepted
+        return verdict.accepted and answers
+
+    async def _clarity(self, start: RunStart) -> float | None:
+        """How far this satellite heard the wake word above its background,
+        on the audio up to the detection. None when it did not say where
+        that is."""
+        split = ms_to_bytes(start.wake_word_audio_ms)
+        if split <= 0:
+            return None
+        with timing.measure("measuring the wake word"):
+            await self.audio.wait_for(split)
+            return arbitration.clarity(self.audio.data(0, split))
 
     async def _judge(self, request: VerifyRequest) -> Verdict:
         """Run the verifier over as much of the run as it asks to see.
