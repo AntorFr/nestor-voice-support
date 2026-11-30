@@ -22,6 +22,7 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 
+from . import timing
 from .protocol import (
     API_VERSION,
     MAX_RUN_SECONDS,
@@ -184,12 +185,15 @@ class _Run:
         self.start: RunStart | None = None
         self._started = asyncio.Event()
         self._abandoned = False
+        self._verifying_since: float | None = None
 
     def begin(self, start: RunStart) -> None:
         if self.start is not None:
             _LOGGER.warning("Ignoring a second run-start")
             return
         self.start = start
+        if start.wake_word_phrase is not None:
+            self._verifying_since = time.monotonic()
         self._started.set()
 
     async def drain(self) -> None:
@@ -227,17 +231,27 @@ class _Run:
         """
         if self.start is None:
             self._abandoned = True
+        elif self._verifying_since is not None:
+            _LOGGER.info(
+                "%s: %s: run ended before verdict (%.0f ms)",
+                self.start.satellite_id or "unknown satellite",
+                self.start.wake_word_phrase,
+                (time.monotonic() - self._verifying_since) * 1000,
+            )
         self._started.set()
 
     async def send(self, event: Any) -> None:
         if not self.websocket.closed:
             await self.websocket.send_json(event.to_json())
+            if isinstance(event, (WakeWordEnd, WakeWordRejected)):
+                self._verifying_since = None
 
     async def analyse(self) -> None:
         await self._started.wait()
         if (self.start is None) or self._abandoned:
             return
 
+        timing.satellite_id.set(self.start.satellite_id or "unknown satellite")
         try:
             if not await self._wake_word(self.start):
                 return
@@ -245,7 +259,7 @@ class _Run:
         except asyncio.CancelledError:
             raise
         except Exception:  # pylint: disable=broad-except
-            _LOGGER.exception("Run failed")
+            _LOGGER.exception("%s: run failed", timing.satellite_id.get())
             await self.send(Error("internal", "the run could not be analysed"))
 
     # ------------------------------------------------------------------
@@ -263,6 +277,7 @@ class _Run:
             await self.send(WakeWordEnd(phrase, start.wake_word_audio_ms))
             return True
 
+        satellite = timing.satellite_id.get()
         began = time.monotonic()
         request = VerifyRequest(
             wake_word_phrase=phrase,
@@ -270,33 +285,34 @@ class _Run:
             wake_word_audio_ms=start.wake_word_audio_ms,
         )
         verdict = await self._judge(request)
+        if verdict.accepted:
+            await self.send(
+                WakeWordEnd(
+                    phrase,
+                    start.wake_word_audio_ms
+                    if verdict.wake_word_audio_ms is None
+                    else verdict.wake_word_audio_ms,
+                )
+            )
+        else:
+            await self.send(WakeWordRejected(phrase, verdict.reason))
+        if self._verifying_since is not None:
+            return False
 
         reason = verdict.reason
         if (reason is not None) and (not verdict.accepted) and verdict.confusable:
             reason = f"{reason}: '{verdict.confusable}'"
         _LOGGER.info(
-            "%s: %s%s (%.0f ms)",
+            "%s: %s: %s%s (%.0f ms)",
+            satellite,
             phrase,
             "accepted" if verdict.accepted else "rejected",
             "" if reason is None else f" ({reason})",
             (time.monotonic() - began) * 1000,
         )
         if verdict.detail:
-            _LOGGER.debug("%s: %s", phrase, verdict.detail)
-
-        if not verdict.accepted:
-            await self.send(WakeWordRejected(phrase, verdict.reason))
-            return False
-
-        await self.send(
-            WakeWordEnd(
-                phrase,
-                start.wake_word_audio_ms
-                if verdict.wake_word_audio_ms is None
-                else verdict.wake_word_audio_ms,
-            )
-        )
-        return True
+            _LOGGER.debug("%s: %s: %s", satellite, phrase, verdict.detail)
+        return verdict.accepted
 
     async def _judge(self, request: VerifyRequest) -> Verdict:
         """Run the verifier over as much of the run as it asks to see.
@@ -309,7 +325,8 @@ class _Run:
             # A detection that did not say how long it was: the window is
             # everything there is, so wait for the run to end.
             wanted = MAX_RUN_BYTES
-        final = not await self.audio.wait_for(wanted)
+        with timing.measure("waiting for wake word audio"):
+            final = not await self.audio.wait_for(wanted)
 
         while True:
             pcm = self.audio.data()
@@ -318,11 +335,13 @@ class _Run:
                     answer = await self.verifier.verify(request, pcm, final)
             except TimeoutError:
                 _LOGGER.warning(
-                    "Verification timed out after %.1fs; accepting", VERIFY_TIMEOUT
+                    "%s: verification timed out after %.1fs; accepting",
+                    timing.satellite_id.get(),
+                    VERIFY_TIMEOUT,
                 )
                 return Verdict(accepted=True, reason="timeout")
             except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Verification failed; accepting")
+                _LOGGER.exception("%s: verification failed; accepting", timing.satellite_id.get())
                 return Verdict(accepted=True, reason="error")
 
             if isinstance(answer, Verdict):
@@ -334,7 +353,8 @@ class _Run:
 
             # It wants to hear further into the run: wait for that much more.
             wanted = len(pcm) + ms_to_bytes(answer.ms)
-            final = not await self.audio.wait_for(wanted)
+            with timing.measure("waiting for more wake word audio"):
+                final = not await self.audio.wait_for(wanted)
 
     async def _endpoint(self, start: RunStart) -> None:
         """Say where speech begins and where the command ends."""
@@ -361,8 +381,9 @@ class _Run:
             warm=wake,
         )
         _LOGGER.debug(
-            "Endpointing from %d ms (gain %.1f, from wake %.1f and command"
+            "%s: endpointing from %d ms (gain %.1f, from wake %.1f and command"
             " %.1f; %.2fs of silence ends it)",
+            timing.satellite_id.get(),
             split_ms,
             endpointer.gain,
             wake_gain,
@@ -387,7 +408,8 @@ class _Run:
             if ended:
                 assert endpointer.ended_at is not None
                 _LOGGER.info(
-                    "Command ended after %.2fs (%s)",
+                    "%s: command ended after %.2fs (%s)",
+                    timing.satellite_id.get(),
                     endpointer.ended_at,
                     endpointer.reason,
                 )
@@ -400,10 +422,11 @@ class _Run:
             # The ceiling is the app's: Home Assistant is told where the
             # boundary is, and why is written down here.
             _LOGGER.info(
-                "Run reached max_run_ms (%d ms); ending the command there",
+                "%s: run reached max_run_ms (%d ms); ending the command there",
+                timing.satellite_id.get(),
                 bytes_to_ms(MAX_RUN_BYTES),
             )
             await self.send(SttVadEnd(bytes_to_ms(len(self.audio))))
             return
 
-        _LOGGER.debug("The satellite stopped streaming after %.2fs", endpointer.elapsed)
+        _LOGGER.debug("%s: stopped streaming after %.2fs", timing.satellite_id.get(), endpointer.elapsed)

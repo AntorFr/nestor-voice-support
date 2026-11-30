@@ -25,6 +25,7 @@ import logging
 import time
 from pathlib import Path
 
+from ..timing import timed_lock
 from .config import UNCAPPED_GRAPHS, DecoderConfig
 from .kaldi import FRAME_SHIFT, BestCost, CtmWord, SpeechTools, read_words_txt
 from .model import PreparedModel
@@ -149,7 +150,7 @@ class _DecoderProcess:
         wanted = self.tags if tags is None else tags
         request = str(wav_path) if tags is None else ",".join(tags) + f"\t{wav_path}"
 
-        async with self._lock:
+        async with timed_lock(self._lock, "Kaldi decode"):
             if self.proc is None and self._restart:
                 self._restart = False
                 await self.start()
