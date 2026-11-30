@@ -32,11 +32,10 @@ from .ctc.model import CtcModel
 from .ctc.runtime import release_memory
 from .ctc.wake import LEAD, WakeConfig, WakeVerifier
 from .timing import timed_lock
-from .wake_ratio import RatioVerdict, WakeRatio
+from .wake_ratio import OVERRIDABLE, RatioVerdict, WakeRatio
 
 _LOGGER = logging.getLogger(__name__)
 
-SAMPLE_RATE = 16000
 
 
 @dataclass(frozen=True)
@@ -102,6 +101,12 @@ PLACE_AFTER_SECONDS = 0.3
 cannot be found ending after the detection, which it often does; past
 0.3 s, nothing changed."""
 
+PLACE_BEFORE_SECONDS = 1.0 + LEAD
+"""How far before the detection placement starts reading: 1.0 s, where it
+anchored the phrase when Kaldi gave no start for it, and the placer's lead
+before that. Fixed rather than taken from Kaldi's alignment, so that the
+encoder can start before Kaldi has answered."""
+
 SPLIT_BOUND = 0.3
 """Seconds past Kaldi's end of the phrase that the CTC head may still end it."""
 
@@ -123,6 +128,18 @@ def _released[T](function: Callable[..., T], *args: Any) -> T:
 
 def to_float(pcm: bytes) -> np.ndarray:
     return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+@dataclass(frozen=True)
+class Encoded:
+    """What the encoder made of a slice of audio: the expensive part of both
+    the second opinion and placement, and the only part that needs the
+    model."""
+
+    log_probs: np.ndarray
+    """``[T, V]`` natural-log probabilities."""
+
+    frame_seconds: float
 
 
 class CtcWake:
@@ -159,35 +176,43 @@ class CtcWake:
     def knows(self, wake_id: str) -> bool:
         return wake_id in self._placers
 
-    async def second_opinion(self, wake_id: str, rejected_by: str | None, pcm: bytes) -> RatioVerdict | None:
-        """Whether a Kaldi rejection is overturned; None when it may not be."""
+    async def encode(self, stage: str, pcm: bytes) -> Encoded:
+        """The encoder over ``pcm``: what the second opinion and placement
+        need of the model. It reads no verdict, so it can run while Kaldi is
+        still deciding."""
+        log_probs, frame_seconds = await self._in_thread(
+            stage, self.model.log_probs, to_float(pcm)
+        )
+        return Encoded(log_probs, frame_seconds)
+
+    async def second_opinion(
+        self, wake_id: str, rejected_by: str | None, encoded: Encoded
+    ) -> RatioVerdict | None:
+        """Whether a Kaldi rejection is overturned, from the encoder's view of
+        the second opinion's window; None when it may not be."""
         ratio = self._ratios.get(wake_id)
         if ratio is None:
             return None
-        return await self._in_thread(
-            "Parakeet second opinion", ratio.judge, rejected_by, pcm
-        )
+        if rejected_by not in OVERRIDABLE:
+            return RatioVerdict(False)
+        return await asyncio.to_thread(ratio.judge_log_probs, encoded.log_probs)
 
     async def place(
-        self, wake_id: str, pcm: bytes, wake_start: float | None, kaldi_end: float
+        self, wake_id: str, encoded: Encoded, offset: float, kaldi_end: float
     ) -> tuple[float, str | None]:
-        """Where the command starts, in seconds from the start of ``pcm``, and
-        the spelling the wake phrase was found as (None: Kaldi's end).
+        """Where the command starts, in seconds from the start of the run,
+        and the spelling the wake phrase was found as (None: Kaldi's end).
 
-        ``pcm`` should run ``PLACE_AFTER_SECONDS`` past the detection.
-        voice-incubator's placement (engine.py ``_place``), then never before
-        Kaldi's end plus ``KALDI_LEAD``.
+        ``encoded`` is the audio from ``offset`` seconds into the run --
+        ``PLACE_BEFORE_SECONDS`` before the detection -- to
+        ``PLACE_AFTER_SECONDS`` past it. voice-incubator's placement
+        (engine.py ``_place``), then never before Kaldi's end plus
+        ``KALDI_LEAD``.
         """
         placer = self._placers[wake_id]
         wake = self.wake_words[wake_id]
-        return await self._in_thread(
-            "Parakeet boundary placement",
-            self._place,
-            placer,
-            wake,
-            pcm,
-            wake_start,
-            kaldi_end,
+        return await asyncio.to_thread(
+            self._place, placer, wake, encoded, offset, kaldi_end
         )
 
     async def _in_thread[T](self, stage: str, function: Callable[..., T], *args: Any) -> T:
@@ -226,17 +251,15 @@ class CtcWake:
         if (not task.cancelled()) and (error := task.exception()) is not None:
             _LOGGER.debug("Parakeet failed: %r", error)
 
+    @staticmethod
     def _place(
-        self,
         placer: WakeVerifier,
         wake: WakeWordCtc,
-        pcm: bytes,
-        wake_start: float | None,
+        encoded: Encoded,
+        offset: float,
         kaldi_end: float,
     ) -> tuple[float, str | None]:
-        anchor = wake_start if wake_start is not None else max(0.0, kaldi_end - 1.0)
-        offset = max(0.0, anchor - LEAD)
-        log_probs, frame_seconds = self.model.log_probs(to_float(pcm)[int(offset * SAMPLE_RATE) :])
+        log_probs, frame_seconds = encoded.log_probs, encoded.frame_seconds
         bound = int((kaldi_end - offset + SPLIT_BOUND) / frame_seconds)
         found = placer.verify_log_probs(log_probs, frame_seconds, max_end=bound)
         end = int((kaldi_end - offset) / frame_seconds) - 1

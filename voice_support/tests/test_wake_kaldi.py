@@ -30,7 +30,13 @@ from voice.verify import (  # noqa: E402
     Verdict,
     VerifyRequest,
 )
-from voice.wake_kaldi import RATIO_WINDOW_MS, TAIL_MS, KaldiVerifier  # noqa: E402
+from voice.wake_kaldi import (  # noqa: E402
+    OPINION,
+    PLACEMENT,
+    RATIO_WINDOW_MS,
+    TAIL_MS,
+    KaldiVerifier,
+)
 from voice.wake_ratio import RatioVerdict  # noqa: E402
 
 PREROLL_MS = 1000
@@ -67,6 +73,8 @@ class Verifier(KaldiVerifier):
         self._decodes = {"okay_nabu": None}
         self._decoded = {}
         self._decoding = set()
+        self._in_flight = {}
+        self._encodings = {}
         self._pools = []
         self.config = SimpleNamespace(
             max_window_seconds=1.4,
@@ -254,6 +262,8 @@ class SlowVerifier(KaldiVerifier):
         self.finished = False
         self._decoding = set()
         self._decoded = {}
+        self._in_flight = {}
+        self._encodings = {}
 
     async def _decode_window(self, wake_id, window):
         await self.release.wait()
@@ -279,23 +289,29 @@ async def test_a_cancelled_run_still_finishes_its_decode():
 
 
 class Ctc:
-    """The CTC head, scripted: a second opinion and a placement."""
+    """The CTC head, scripted: the encoder, a second opinion and a placement.
+    An encoding stands for the audio it was given: its length."""
 
     def __init__(self, overturned=False, placed=0.9):
         self.overturned = overturned
         self.placed = placed
+        self.encoded = []
         self.judged = []
         self.places = []
 
     def knows(self, wake_id):
         return wake_id == "okay_nabu"
 
-    async def second_opinion(self, wake_id, rejected_by, pcm):
-        self.judged.append((rejected_by, len(pcm)))
+    async def encode(self, stage, pcm):
+        self.encoded.append((stage, len(pcm)))
+        return len(pcm)
+
+    async def second_opinion(self, wake_id, rejected_by, encoded):
+        self.judged.append((rejected_by, encoded))
         return RatioVerdict(self.overturned, score=1.0 if self.overturned else 2.0)
 
-    async def place(self, wake_id, pcm, wake_start, kaldi_end):
-        self.places.append((len(pcm), wake_start, kaldi_end))
+    async def place(self, wake_id, encoded, offset, kaldi_end):
+        self.places.append((encoded, offset, kaldi_end))
         return self.placed, "okay nabu"
 
 
@@ -310,8 +326,9 @@ async def test_placement_hears_past_the_detection():
 
     assert answer.accepted
     assert answer.wake_word_audio_ms == 1050
-    # Kaldi's times are from the start of the run, not of its window
-    assert ctc.places == [(PREROLL + TAIL, 0.2 + 0.0, 0.9)]
+    # From 1.5 s before the detection (all of a 1 s pre-roll) to the tail,
+    # read from the start of the run; Kaldi's end too
+    assert ctc.places == [(PREROLL + TAIL, 0.0, 0.9)]
 
 
 class Remembering(Verifier):
@@ -381,3 +398,78 @@ async def test_a_confusable_is_not_second_guessed():
     assert not answer.accepted
     assert answer.reason == "confusable"
     assert ctc.judged == []
+
+
+class SlowPlacing(Verifier):
+    """Real decode bookkeeping, a decoder released by hand, and the CTC head."""
+
+    def __init__(self, ctc, answer):
+        super().__init__([], split=SPLIT_PLACED, ctc=ctc)
+        self.release = asyncio.Event()
+        self.answer = answer
+        self.decodes = 0
+
+    async def _decode(self, wake_id, window):
+        return await KaldiVerifier._decode(self, wake_id, window)
+
+    async def _decode_window(self, wake_id, window):
+        self.decodes += 1
+        await self.release.wait()
+        return self.answer
+
+
+@pytest.mark.asyncio
+async def test_parakeet_works_while_a_slow_decode_runs():
+    """Kaldi has not answered by the time the audio past the detection is
+    due: the verifier fetches it, and placement's encoder starts beside the
+    decode instead of after it."""
+    ctc = Ctc(placed=1.05)
+    verifier = SlowPlacing(ctc, result(True, split=0.9, wake_start=0.2))
+
+    assert await verify(verifier, PREROLL_MS) == MoreAudio(ms=TAIL_MS)
+    assert ctc.encoded == [(OPINION, PREROLL)]
+
+    asking = asyncio.create_task(verify(verifier, PREROLL_MS + TAIL_MS))
+    await asyncio.sleep(0.05)
+    assert not asking.done()
+    assert ctc.encoded == [(OPINION, PREROLL), (PLACEMENT, PREROLL + TAIL)]
+
+    verifier.release.set()
+    answer = await asking
+    assert answer.accepted
+    assert answer.wake_word_audio_ms == 1050
+    # Asked again, the verifier waited for the decode it had started
+    assert verifier.decodes == 1
+
+
+@pytest.mark.asyncio
+async def test_a_quick_decode_is_not_held_up_for_the_audio_past_the_detection():
+    """A refusal that needs no placement is said as soon as Kaldi says it."""
+    ctc = Ctc()
+    verifier = Verifier([result(False, split=0.8, rejected_by="confusable")], split=SPLIT_PLACED, ctc=ctc)
+
+    answer = await asyncio.wait_for(verify(verifier, PREROLL_MS), timeout=TAIL_MS / 2000)
+
+    assert answer.reason == "confusable"
+
+
+class Blocking(Ctc):
+    """A CTC head whose encoder never finishes on its own."""
+
+    async def encode(self, stage, pcm):
+        self.encoded.append((stage, len(pcm)))
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_parakeet_work_the_verdict_does_not_need_is_dropped():
+    ctc = Blocking()
+    verifier = Verifier([result(False, split=0.8, rejected_by="confusable")], split=SPLIT_PLACED, ctc=ctc)
+
+    answer = await verify(verifier, PREROLL_MS + TAIL_MS)
+    await asyncio.sleep(0)
+
+    assert answer.reason == "confusable"
+    assert [stage for stage, _ in ctc.encoded] == [OPINION, PLACEMENT]
+    assert all(task.cancelled() for task in verifier._encodings.values())
+
