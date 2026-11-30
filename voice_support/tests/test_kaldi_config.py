@@ -1,0 +1,65 @@
+"""The confusable graph's search cap: its own, far above the others'."""
+
+import asyncio
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+from voice.kaldi import pool  # noqa: E402
+from voice.kaldi.config import ConfigError, DecoderConfig, load_config  # noqa: E402
+
+WAKE_YAML = Path(__file__).parent.parent / "wake.yaml"
+
+
+def test_the_confusable_graph_has_a_cap_of_its_own():
+    decoder = DecoderConfig()
+    assert decoder.confusable_max_active == 1500
+    assert "--max-active=700" in decoder.args("kw")
+    assert "--max-active=1500" in decoder.args("kwc")
+    assert "--max-active=700" not in decoder.args("kwc")
+
+
+def test_no_cap_at_all_is_still_possible():
+    decoder = DecoderConfig.from_dict({"confusable_max_active": 0})
+    assert not [arg for arg in decoder.args("kwc") if arg.startswith("--max-active")]
+
+
+@pytest.mark.parametrize("cap", [-1, 500])
+def test_a_cap_below_the_others_is_refused(cap):
+    """At 700 it let "okay nebula" through a third of the time."""
+    with pytest.raises(ConfigError):
+        DecoderConfig.from_dict({"confusable_max_active": cap})
+
+
+def test_the_shipped_config_sets_it():
+    assert load_config(WAKE_YAML).decoder.confusable_max_active == 1500
+
+
+def test_the_resident_decoder_is_told(monkeypatch, tmp_path):
+    started = {}
+    (tmp_path / "graph_kwc").mkdir()
+    (tmp_path / "graph_kwc" / "words.txt").write_text("<eps> 0\n")
+
+    async def create_subprocess_exec(*args, **kwargs):
+        started["args"] = args
+        stdout = SimpleNamespace(readline=lambda: asyncio.sleep(0, b"READY\n"))
+        return SimpleNamespace(stdout=stdout, stderr=None, returncode=None)
+
+    monkeypatch.setattr(pool.asyncio, "create_subprocess_exec", create_subprocess_exec)
+    model = SimpleNamespace(online_conf="online.conf", final_mdl="final.mdl")
+    tools = SimpleNamespace(extended_env={})
+    entries = (
+        ("okay_nabu_prefix", "prefix", tmp_path),
+        ("okay_nabu_kwc", "kwc", tmp_path),
+    )
+    process = pool._DecoderProcess(Path("decoderd"), model, tools, DecoderConfig(), entries)
+    asyncio.run(process.start())
+
+    args = started["args"]
+    assert "--max-active=700" in args
+    assert "--uncapped-max-active=1500" in args
+    assert "--uncapped-graphs=okay_nabu_kwc" in args

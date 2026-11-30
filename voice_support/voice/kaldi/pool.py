@@ -81,6 +81,7 @@ class _DecoderProcess:
             # the Python side does.
             *self.decoder.args(GRAPH_TAGS[0]),
             "--frame-subsampling-factor=3",
+            f"--uncapped-max-active={self.decoder.confusable_max_active}",
             # By the names the daemon knows them by: it matches these against
             # the tags it was given, and a confusable graph it fails to
             # recognize here is capped, which silently accepts false wakes.
@@ -334,14 +335,15 @@ async def maybe_start_shared_decoder(
         return None
 
     _LOGGER.info(
-        "Resident decoders for %s: %s (%d graphs; beam=%s max-active=%d "
-        "except %s; %.1f s)",
+        "Resident decoders for %s: %s (%d graphs; beam=%s max-active=%d, "
+        "%s %s; %.1f s)",
         ", ".join(graph_dirs),
         " | ".join("+".join(group) for _, group in processes),
         sum(len(process.entries) for process, _ in processes),
         decoder.beam,
         decoder.max_active,
         "/".join(sorted(UNCAPPED_GRAPHS)),
+        decoder.confusable_max_active or "uncapped",
         time.monotonic() - started,
     )
     return SharedDecoder(processes)
@@ -415,13 +417,14 @@ async def maybe_start_decoder(
         return None
 
     _LOGGER.info(
-        "Resident decoders ready for %s (%s; beam=%s max-active=%d except %s; "
+        "Resident decoders ready for %s (%s; beam=%s max-active=%d, %s %s; "
         "%.1f s)",
         graph_dir.name,
         " | ".join("+".join(tags) for tags in decoder.groups),
         decoder.beam,
         decoder.max_active,
         "/".join(sorted(UNCAPPED_GRAPHS)),
+        decoder.confusable_max_active or "uncapped",
         time.monotonic() - started,
     )
     return ResidentDecoder(processes)

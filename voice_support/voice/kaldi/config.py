@@ -27,6 +27,7 @@ _TOKEN_RE = re.compile(r"/([^/]+)/|(\S+)")
 DEFAULT_BEAM = 10.0
 DEFAULT_MAX_ACTIVE = 700
 DEFAULT_LATTICE_BEAM = 1.0
+DEFAULT_CONFUSABLE_MAX_ACTIVE = 1500
 
 # How the four graphs are shared out between resident decoder processes.
 #
@@ -44,7 +45,7 @@ DEFAULT_LATTICE_BEAM = 1.0
 # searches together and the two dearest together).
 DEFAULT_GROUPS: tuple[tuple[str, ...], ...] = (("kw", "bg"), ("prefix", "kwc"))
 
-# Graphs that must never have their active-state count capped.
+# Graphs that must not have their active-state count capped at `max_active`.
 #
 # `max_active` keeps only the N best-scoring states per frame. In the forced
 # graphs (kw, prefix) there is essentially one path, and in bg the best path
@@ -56,6 +57,15 @@ DEFAULT_GROUPS: tuple[tuple[str, ...], ...] = (("kw", "bg"), ("prefix", "kwc"))
 # is silently accepted. Measured: with kwc capped at 700, three recordings of
 # "okay natalie" were accepted as "okay nabu"; uncapped, all three are
 # rejected as confusable.
+#
+# Uncapped, though, kwc is the dearest of the four searches. It gets a cap of
+# its own, `confusable_max_active`, far above the others'. On 787 near misses
+# the detector fired on (TTS "okay natalie", "okay nebula", "okay now", ...),
+# the app accepted 93 uncapped, 92 at 3000, 95 at 1500 and 110 at 700 ("okay
+# nebula" 23% -> 34%); of 6,250 real wake words, 92.4% uncapped and 92.5% at
+# 1500. Two runs of the same setup differ by about 5 verdicts. On a Home
+# Assistant Green, two processes' decode went from a median 658 ms and 1070 ms
+# for the slowest tenth to 548 and 883 ms at 1500 (3000: 623 and 1032).
 UNCAPPED_GRAPHS = frozenset({"kwc"})
 
 DEFAULT_THETA_PREFIX = 0.85
@@ -97,10 +107,14 @@ class DecoderConfig:
     max_active: int = DEFAULT_MAX_ACTIVE
     lattice_beam: float = DEFAULT_LATTICE_BEAM
     groups: tuple[tuple[str, ...], ...] = DEFAULT_GROUPS
+    confusable_max_active: int = DEFAULT_CONFUSABLE_MAX_ACTIVE
+    """`max_active` for UNCAPPED_GRAPHS; 0 for none."""
 
     @staticmethod
     def from_dict(data: dict[str, Any]) -> "DecoderConfig":
-        unknown = set(data) - {"beam", "max_active", "lattice_beam", "groups"}
+        unknown = set(data) - {
+            "beam", "max_active", "lattice_beam", "groups", "confusable_max_active",
+        }
         if unknown:
             raise ConfigError(f"Unknown decoder keys: {sorted(unknown)}")
         decoder = DecoderConfig(
@@ -108,22 +122,35 @@ class DecoderConfig:
             max_active=int(data.get("max_active", DEFAULT_MAX_ACTIVE)),
             lattice_beam=float(data.get("lattice_beam", DEFAULT_LATTICE_BEAM)),
             groups=_load_groups(data.get("groups")),
+            confusable_max_active=int(
+                data.get("confusable_max_active", DEFAULT_CONFUSABLE_MAX_ACTIVE)
+            ),
         )
         if decoder.beam <= 0 or decoder.lattice_beam <= 0 or decoder.max_active < 1:
             raise ConfigError(
                 "decoder: beam and lattice_beam must be > 0, max_active >= 1"
+            )
+        if decoder.confusable_max_active < 0 or (
+            0 < decoder.confusable_max_active < decoder.max_active
+        ):
+            raise ConfigError(
+                "decoder: confusable_max_active must be 0 (no cap) or at least "
+                "max_active: a tighter cap prunes the rival the confusable "
+                "graph looks for"
             )
         return decoder
 
     def args(self, tag: str) -> list[str]:
         """Decoder flags for one graph.
 
-        `max_active` is deliberately not applied to the confusable graph; see
-        UNCAPPED_GRAPHS.
+        `max_active` is deliberately not applied to the confusable graph,
+        which has `confusable_max_active` instead; see UNCAPPED_GRAPHS.
         """
         args = [f"--beam={self.beam}", f"--lattice-beam={self.lattice_beam}"]
         if tag not in UNCAPPED_GRAPHS:
             args.append(f"--max-active={self.max_active}")
+        elif self.confusable_max_active > 0:
+            args.append(f"--max-active={self.confusable_max_active}")
         return args
 
 

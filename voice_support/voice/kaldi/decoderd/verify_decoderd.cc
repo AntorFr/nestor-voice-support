@@ -158,6 +158,7 @@ int main(int argc, char *argv[]) {
     BaseFloat chunk_length_secs = 0.18;
     std::string silence_weighting_graph;
     std::string uncapped_graphs;
+    int32 uncapped_max_active = 0;
 
     feature_opts.Register(&po);
     decodable_opts.Register(&po);
@@ -174,6 +175,10 @@ int main(int argc, char *argv[]) {
                 "confusable graph must be listed: capping the number of "
                 "active states prunes the rival hypothesis it exists to find, "
                 "which silently accepts false positives");
+    po.Register("uncapped-max-active", &uncapped_max_active,
+                "--max-active for the --uncapped-graphs instead of none (0: "
+                "none). It has to be far above --max-active: the rival they "
+                "look for scores worse than the wake phrase until it wins");
     po.Read(argc, argv);
 
     if (po.NumArgs() < 4 || (po.NumArgs() - 1) % 3 != 0) {
@@ -209,7 +214,9 @@ int main(int argc, char *argv[]) {
       graphs[g].opts = decoder_opts;
       if (std::find(uncapped.begin(), uncapped.end(), graphs[g].tag) !=
           uncapped.end()) {
-        graphs[g].opts.max_active = std::numeric_limits<int32>::max();
+        graphs[g].opts.max_active = uncapped_max_active > 0
+                                        ? uncapped_max_active
+                                        : std::numeric_limits<int32>::max();
       }
       graphs[g].fst = fst::ReadFstKaldiGeneric(po.GetArg(3 + 3 * g));
       const std::string wb = po.GetArg(4 + 3 * g);

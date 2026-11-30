@@ -57,8 +57,12 @@ resident_decoders: true
 # 200-500 ms each). Narrowing the search is the second big latency knob.
 #
 # max_active is NOT applied to the confusable graph, whatever you set here --
-# capping it prunes the rival hypothesis that graph exists to find and
-# silently accepts false positives. See README "Performance".
+# capping it that low prunes the rival hypothesis that graph exists to find
+# and silently accepts false positives. It has confusable_max_active instead
+# (0: no cap), which may not be set below max_active. Of 787 near misses the
+# detector fired on, the app accepted 93 uncapped, 95 at 1500 and 110 at
+# 700; of 6,250 real wake words 92.4% uncapped, 92.5% at 1500. At 1500 the
+# decode on a Home Assistant Green is 17% faster (voice/kaldi/config.py).
 #
 # Set beam: 12.0 and max_active: 2147483647 to restore Kaldi's unnarrowed
 # search; it was measured to give identical costs, alignments, split points
@@ -66,6 +70,7 @@ resident_decoders: true
 decoder:
   beam: 10.0
   max_active: 700
+  confusable_max_active: 1500
   lattice_beam: 1.0
 
   # How the four graphs are shared out between resident decoder processes.
