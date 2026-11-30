@@ -9,6 +9,11 @@
   92.5% of British wake words are now accepted instead of 65.5%, 93.1% of
   American ones instead of 73.0%, and 93.8% of Australian and New Zealand
   ones instead of 64.7%.
+- A run Home Assistant hangs up on while Parakeet is placing or
+  second-guessing its wake word keeps the model until that call is done,
+  instead of the next run's call starting beside it. Two at once on a
+  Home Assistant Green slowed both, so a run cut off at the satellite's
+  deadline could make the next one miss it too.
 
 ## 0.2.1
 

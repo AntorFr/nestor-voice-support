@@ -146,6 +146,7 @@ class CtcWake:
                 WakeConfig(wake.spellings, scoring="best"), model.vocab, "en"
             )
         self._lock = asyncio.Lock()
+        self._working: set[asyncio.Task[Any]] = set()
 
     @classmethod
     def load(cls, model_dir: Path, wake_ids: list[str], threads: int = 2) -> CtcWake:
@@ -163,8 +164,9 @@ class CtcWake:
         ratio = self._ratios.get(wake_id)
         if ratio is None:
             return None
-        async with timed_lock(self._lock, "Parakeet second opinion"):
-            return await asyncio.to_thread(_released, ratio.judge, rejected_by, pcm)
+        return await self._in_thread(
+            "Parakeet second opinion", ratio.judge, rejected_by, pcm
+        )
 
     async def place(
         self, wake_id: str, pcm: bytes, wake_start: float | None, kaldi_end: float
@@ -178,10 +180,51 @@ class CtcWake:
         """
         placer = self._placers[wake_id]
         wake = self.wake_words[wake_id]
-        async with timed_lock(self._lock, "Parakeet boundary placement"):
-            return await asyncio.to_thread(
-                _released, self._place, placer, wake, pcm, wake_start, kaldi_end
-            )
+        return await self._in_thread(
+            "Parakeet boundary placement",
+            self._place,
+            placer,
+            wake,
+            pcm,
+            wake_start,
+            kaldi_end,
+        )
+
+    async def _in_thread[T](self, stage: str, function: Callable[..., T], *args: Any) -> T:
+        """``function`` in a thread, holding the model until the thread is done.
+
+        A thread cannot be cancelled. A run Home Assistant hangs up on leaves
+        its model call running, and releasing the lock with the caller would
+        start the next run's beside it: two encoders sharing the cores of a
+        Green, each slower, so that every run cut off at the satellite's
+        deadline made the next one miss it too. So the lock belongs to the
+        work, not to the caller, as the Kaldi decode's does; and work whose
+        caller is gone before it got the model is not started at all.
+        """
+        began = False
+
+        async def locked() -> T:
+            nonlocal began
+            async with timed_lock(self._lock, stage):
+                began = True
+                return await asyncio.to_thread(_released, function, *args)
+
+        task = asyncio.ensure_future(locked())
+        self._working.add(task)
+        task.add_done_callback(self._finished)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not began:
+                task.cancel()
+            raise
+
+    def _finished(self, task: asyncio.Task[Any]) -> None:
+        self._working.discard(task)
+        # Read here as well, since the caller may have gone: an error nobody
+        # reads is otherwise reported at exit as never retrieved.
+        if (not task.cancelled()) and (error := task.exception()) is not None:
+            _LOGGER.debug("Parakeet failed: %r", error)
 
     def _place(
         self,
