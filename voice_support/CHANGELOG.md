@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- "Okay Nabu" is accepted as "NAB-oo", "NAH-boo" or "nuh-BOO", and no longer
+  refused as the made-up rivals "naboo", "nahbu", "nabou" and "nabby". British
+  speakers were refused a third of the time, mostly as `confusable: 'naboo'`
+  or `'nabby'`. On the Wake Word Collective's English-speaking recordings,
+  92.5% of British wake words are now accepted instead of 65.5%, 93.1% of
+  American ones instead of 73.0%, and 93.8% of Australian and New Zealand
+  ones instead of 64.7%.
+
 ## 0.2.1
 
 - Runs on x86-64 CPUs without AVX2, such as the Dell Optiplex 990's Sandy
