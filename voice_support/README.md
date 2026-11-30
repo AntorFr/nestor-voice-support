@@ -196,6 +196,39 @@ truncated; sliding only on a pinned split gained +3.8 and +0.7 and took nothing
 from anyone. Audio for the whole run is already arriving, so this is the app
 waiting rather than asking Home Assistant for anything.
 
+### How long it takes
+
+The Voice PE gives up on a verdict 2 s after it starts streaming, and the run
+reaches the app a little after that. On a Home Assistant Green (4x
+Cortex-A55), from the run's first audio to the verdict, over 81 recorded wake
+word windows with the 0.3 s after the detection arriving in real time: a
+median 0.81 s, 1.17 s for the slowest tenth, 1.69 s at most. The same windows
+took 1.32 s, 2.09 s and 3.16 s before the three changes below, and 18 of the
+81 took longer than 1.8 s.
+
+- **The Kaldi decode** is 0.5-1.1 s of that on the Green, and nearly all of it
+  is the four graph searches, not the neural net (about 70 ms). They run in
+  two processes, kw+bg and prefix+kwc, shared by every wake word
+  (`decoder.groups`): 30% less than one process, for about 85 MB more
+  resident (175 MB for the decoders on the Green).
+- **The confusable search** is capped at 1500 active states
+  (`decoder.confusable_max_active`) instead of none: 17% off the decode, and
+  of 787 near misses 95 accepted against 93 uncapped (110 at 700).
+- **Parakeet's encoder**, about 0.34 s a slice on the Green, runs beside the
+  decode rather than after it, for the second opinion's window and for
+  placement's. Placement reads from 1.5 s before the detection, so it needs
+  nothing from Kaldi until it scores.
+
+Tried and dropped, for changing nothing: compiling the decoder and Kaldi's
+search for the A55 (`-O3 -mcpu=cortex-a55`), a decoder typed for the graphs'
+`ConstFst`, and taking the best path without determinizing a lattice. The
+search is bound by memory, not by instructions. A 1.2 s window saved 7% and
+changed 305 of 7,042 verdicts both ways; the confusables were measured
+against 1.4 s.
+
+On a desktop x86 the decode is about 60 ms, and an accepted wake word waits
+mostly for the 0.3 s past the detection that placement reads.
+
 ## Failing open
 
 Every failure path accepts the detection: an app that is down, slow, confused,
