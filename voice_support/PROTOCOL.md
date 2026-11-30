@@ -112,6 +112,41 @@ same clock Home Assistant's chunks already carry.
 A rejection ends the run. The app sends nothing else and Home Assistant closes
 the connection.
 
+`reason` is for logs. Besides the verifier's own (`prefix`, `last`,
+`confusable`), two say the run lost to another satellite's run (below):
+`answered_elsewhere`, and `refused_elsewhere` when a satellite that heard the
+wake word clearly better refused it.
+
+## Several satellites, one wake word
+
+Several satellites that hear one wake word open one run each, and nothing in a
+run says the others exist. The app groups them: runs with the same wake word
+whose `run-start`s arrive within 1 s of the first are one utterance, told apart
+by `satellite_id` (a run without one is a satellite of its own).
+
+The satellite that heard the wake word furthest above its background answers.
+The others are sent `wake-word-rejected` with `answered_elsewhere`, most without
+their audio being decoded. A run is verified as soon as it arrives if it heard
+the wake word better than every other run still in the running. That includes
+the first run, and a clearer one that arrives while another is being verified,
+which does not wait for it. A run that heard it worse than one already being
+verified waits, so the nearest satellite never queues at the decoder behind the
+others. No satellite is told anything until the clearest run accepted is known.
+A run that arrives after one was chosen is not verified.
+
+If the clearest run is refused, the next clearest still waiting is verified,
+unless the refusing satellite heard the wake word at least 6 dB more clearly
+than any other run. Then its refusal stands for every run of the utterance
+(`refused_elsewhere`).
+
+Every run of an utterance has its answer within 1.5 s of arriving, inside Home
+Assistant's 2 s deadline. A run still waiting then is told
+`answered_elsewhere`, because the run being verified will answer. A run already
+accepted then answers, because nobody else has.
+
+Home Assistant's own duplicate cooldown still applies, and only the run that
+answers ever reaches it.
+
 The app does not send `stt-start` or `stt-end`. Those are the speech-to-text
 stage, and the app is not running speech-to-text.
 

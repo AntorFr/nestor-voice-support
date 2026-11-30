@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 from aiohttp import ClientSession
 from aiohttp.test_utils import TestServer
@@ -176,11 +177,20 @@ def test_a_confusable_rejection_names_what_was_heard(caplog):
 
 
 async def test_overlapping_verifications_identify_each_satellite(caplog):
+    """Two wake words at once, so neither waits on the other for its turn:
+    the decoder is what they wait for."""
     lock = asyncio.Lock()
     first_started = asyncio.Event()
     second_started = asyncio.Event()
 
     class WaitingVerifier(FakeVerifier):
+        @property
+        def wake_words(self):
+            return [
+                WakeWordInfo(id="okay_nabu", phrase="okay nabu"),
+                WakeWordInfo(id="hey_jarvis", phrase="hey jarvis"),
+            ]
+
         async def verify(self, request, pcm_data, final):
             if request.satellite_id == "storm":
                 second_started.set()
@@ -190,9 +200,9 @@ async def test_overlapping_verifications_identify_each_satellite(caplog):
                     await asyncio.Event().wait()
                 return Verdict(accepted=True)
 
-    async def start(ws, satellite):
+    async def start(ws, satellite, phrase):
         request = RunStart(
-            satellite_id=satellite, wake_word_phrase="okay nabu", wake_word_audio_ms=WAKE_MS
+            satellite_id=satellite, wake_word_phrase=phrase, wake_word_audio_ms=WAKE_MS
         )
         await ws.send_json(request.to_json())
         await ws.send_bytes(pcm(WAKE_MS))
@@ -201,16 +211,16 @@ async def test_overlapping_verifications_identify_each_satellite(caplog):
     app = build_app(WaitingVerifier([]), "Voice", "0.1.0")
     async with TestServer(app) as server, ClientSession() as session:
         async with session.ws_connect(server.make_url("/run")) as first:
-            await start(first, "living_room")
+            await start(first, "living_room", "okay nabu")
             await asyncio.wait_for(first_started.wait(), 2)
             async with session.ws_connect(server.make_url("/run")) as second:
-                await start(second, "storm")
+                await start(second, "storm", "hey jarvis")
                 await asyncio.wait_for(second_started.wait(), 2)
                 await first.close()
                 assert (await second.receive_json(timeout=2))["type"] == "wake-word-end"
 
     assert "living_room: okay nabu: run ended before verdict" in caplog.text
-    assert "storm: okay nabu: accepted" in caplog.text
+    assert "storm: hey jarvis: accepted" in caplog.text
     assert "storm: waiting for test decoder" in caplog.text
     assert "storm: test decoder" in caplog.text
     assert "living_room: test decoder interrupted" in caplog.text
@@ -271,6 +281,228 @@ def test_a_run_with_no_wake_word_is_not_judged():
 
     assert events == []
     assert not verifier.seen
+
+
+# ----------------------------------------------------------------------
+# Several satellites, one wake word
+
+
+def wake(gain: float) -> bytes:
+    """A wake word over a quiet room, ``gain`` as loud as from up close: the
+    last 0.4 s of the run's wake word audio."""
+    rng = np.random.default_rng(1)
+    samples = ms_to_bytes(WAKE_MS) // 2
+    noise = rng.normal(0, 0.003, samples)
+    word = np.zeros(samples)
+    word[-6400:] = 0.2 * np.sin(np.arange(6400) * 2 * np.pi * 200 / 16000)
+    return (np.clip(noise + gain * word, -1, 1) * 32767).astype("<i2").tobytes()
+
+
+class SatelliteVerifier(FakeVerifier):
+    """Answers each satellite as told, taking ``decode`` seconds to, so that
+    others arrive while it does. Records whom it decoded, in order."""
+
+    def __init__(self, answers, decode=0.15):
+        super().__init__([])
+        self.by_satellite = answers
+        self.decode = decode
+        self.started = {}
+
+    @property
+    def wake_words(self):
+        return [
+            WakeWordInfo(id="okay_nabu", phrase="okay nabu"),
+            WakeWordInfo(id="hey_jarvis", phrase="hey jarvis"),
+        ]
+
+    async def verify(self, request, pcm_data, final):
+        self.seen.append(request.satellite_id)
+        self.started[request.satellite_id] = asyncio.get_running_loop().time()
+        await asyncio.sleep(self.decode)
+        return self.by_satellite[request.satellite_id]
+
+
+async def _runs(verifier, satellites, stagger=0.04):
+    """Several satellites' runs on one app, each ``stagger`` seconds after the
+    one before: (satellite_id, wake word, its wake word audio). Every event
+    each was sent, by satellite."""
+    server = TestServer(build_app(verifier, "Voice", "0.1.0"))
+    await server.start_server()
+
+    async def one(session, index, satellite, phrase, audio):
+        await asyncio.sleep(index * stagger)
+        async with session.ws_connect(server.make_url("/run")) as websocket:
+            start = RunStart(
+                satellite_id=satellite,
+                wake_word_phrase=phrase,
+                wake_word_audio_ms=WAKE_MS,
+            )
+            await websocket.send_json(start.to_json())
+            await websocket.send_bytes(audio)
+            await websocket.send_json({"type": "audio-end"})
+            return satellite, [
+                json.loads(message.data)
+                async for message in websocket
+                if message.type.name == "TEXT"
+            ]
+
+    try:
+        async with ClientSession() as session:
+            return dict(
+                await asyncio.gather(
+                    *(one(session, i, *satellite) for i, satellite in enumerate(satellites))
+                )
+            )
+    finally:
+        await server.close()
+
+
+def outcome(events):
+    """What the satellite was told: the event type, and a rejection's reason."""
+    (event,) = events
+    if event["type"] == "wake-word-rejected":
+        return event["wake_word_output"]["reason"]
+    return event["type"]
+
+
+def test_the_nearest_is_verified_and_the_others_are_not_decoded(caplog):
+    caplog.set_level("INFO", logger="voice")
+    verifier = SatelliteVerifier(
+        {"kitchen": Verdict(accepted=True), "office": Verdict(accepted=True)}
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("kitchen", "okay nabu", wake(1.0)),
+                ("office", "okay nabu", wake(0.1)),
+            ],
+        )
+    )
+
+    assert outcome(events["kitchen"]) == "wake-word-end"
+    assert outcome(events["office"]) == "answered_elsewhere"
+    assert verifier.seen == ["kitchen"]
+    assert "okay_nabu: kitchen answers, of 2 satellites" in caplog.text
+    assert "office: okay nabu: rejected (answered_elsewhere) without a decode" in caplog.text
+
+
+def test_a_nearer_satellite_arriving_later_starts_at_once_and_answers():
+    """The far one is verified at once -- nobody else has spoken up yet --
+    and the nearer ones, arriving while it is, start their own verification
+    without waiting for it. The nearest answers."""
+    verifier = SatelliteVerifier(
+        {
+            "hall": Verdict(accepted=True),
+            "office": Verdict(accepted=True),
+            "kitchen": Verdict(accepted=True),
+        }
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("hall", "okay nabu", wake(0.1)),
+                ("office", "okay nabu", wake(0.3)),
+                ("kitchen", "okay nabu", wake(1.0)),
+            ],
+        )
+    )
+
+    assert verifier.seen == ["hall", "office", "kitchen"]
+    # Started before the hall's decode was over, not after it
+    assert verifier.started["kitchen"] - verifier.started["hall"] < verifier.decode
+    assert outcome(events["kitchen"]) == "wake-word-end"
+    assert outcome(events["hall"]) == "answered_elsewhere"
+    assert outcome(events["office"]) == "answered_elsewhere"
+
+
+def test_one_that_heard_it_worse_than_a_run_already_verifying_is_not_decoded():
+    verifier = SatelliteVerifier(
+        {
+            "hall": Verdict(accepted=True),
+            "kitchen": Verdict(accepted=True),
+            "office": Verdict(accepted=True),
+        }
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("hall", "okay nabu", wake(0.1)),
+                ("kitchen", "okay nabu", wake(1.0)),
+                ("office", "okay nabu", wake(0.3)),
+            ],
+        )
+    )
+
+    assert verifier.seen == ["hall", "kitchen"]
+    assert outcome(events["kitchen"]) == "wake-word-end"
+    assert outcome(events["office"]) == "answered_elsewhere"
+
+
+def test_the_nearest_refused_the_next_is_verified_and_answers():
+    """Refused by a satellite that heard it only a little better (4 dB)."""
+    verifier = SatelliteVerifier(
+        {
+            "kitchen": Verdict(accepted=False, reason="last"),
+            "office": Verdict(accepted=True),
+        }
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("kitchen", "okay nabu", wake(1.0)),
+                ("office", "okay nabu", wake(0.6)),
+            ],
+        )
+    )
+
+    assert verifier.seen == ["kitchen", "office"]
+    assert outcome(events["kitchen"]) == "last"
+    assert outcome(events["office"]) == "wake-word-end"
+
+
+def test_the_refusal_of_a_satellite_that_heard_it_clearly_best_stands():
+    verifier = SatelliteVerifier(
+        {
+            "kitchen": Verdict(accepted=False, reason="confusable"),
+            "office": Verdict(accepted=True),
+        }
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("kitchen", "okay nabu", wake(1.0)),
+                ("office", "okay nabu", wake(0.1)),
+            ],
+        )
+    )
+
+    assert verifier.seen == ["kitchen"]
+    assert outcome(events["kitchen"]) == "confusable"
+    assert outcome(events["office"]) == "refused_elsewhere"
+
+
+def test_another_wake_word_at_the_same_time_is_its_own():
+    verifier = SatelliteVerifier(
+        {"kitchen": Verdict(accepted=True), "office": Verdict(accepted=True)}
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("kitchen", "okay nabu", wake(1.0)),
+                ("office", "hey jarvis", wake(0.1)),
+            ],
+        )
+    )
+
+    assert sorted(verifier.seen) == ["kitchen", "office"]
+    assert outcome(events["kitchen"]) == "wake-word-end"
+    assert outcome(events["office"]) == "wake-word-end"
 
 
 # ----------------------------------------------------------------------

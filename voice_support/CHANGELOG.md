@@ -14,6 +14,13 @@
   instead of the next run's call starting beside it. Two at once on a
   Home Assistant Green slowed both, so a run cut off at the satellite's
   deadline could make the next one miss it too.
+- When several satellites hear one wake word, the one that heard it best
+  answers, not the first one verified. A satellite is checked straight away
+  only if it heard the wake word better than every one already being checked,
+  so the nearest no longer waits behind every other one for the decoder, and
+  most of the others are told another satellite answered without their audio
+  being decoded. If the satellite that heard it best refuses it, the next best
+  is checked, unless the first heard it clearly better (6 dB).
 
 ## 0.2.1
 

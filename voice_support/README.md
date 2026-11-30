@@ -69,6 +69,47 @@ near misses the detector fired on ("okay natalie", "okay now", synthesized
 in a room) 21.9% got through against Kaldi's 10.1%, and of 1.5 s windows of
 overheard speech and television 0.29% against 0.19%.
 
+## Which satellite answers
+
+Several satellites in earshot of one person open one run each for the same
+wake word. Verifying them all, first come first served, put the nearest
+satellite behind every other one at the decoder, and Home Assistant then let
+the first one accepted take the wake word. Now the runs of one wake word that
+arrive within 1 s of each other are one utterance (`voice/arbitration.py`,
+from voice-incubator). The satellite that heard it furthest above its
+background answers, and the rest are told `answered_elsewhere`, most without
+being decoded.
+
+How far above the background is the 90th percentile of the wake word audio's
+20 ms frame levels minus the 10th, in dB. A run is verified as soon as it
+arrives if it heard the wake word better than every run already in the
+running. The first one always does: holding it for satellites that may never
+come would slow every wake word in a home with one. A clearer run that
+arrives meanwhile starts at once too, and its verdict decides. A run that
+heard it worse than one already being verified waits, and is decoded only if
+that one is refused. With satellites arriving in an order that has nothing to
+do with distance, N of them start about 1 + 1/2 + ... + 1/N decodes, not N.
+
+A refusal passes the turn to the next clearest still waiting, unless the
+refusing satellite heard it 6 dB clearer than the rest, in which case nobody
+answers. Every run has its answer within 1.5 s, inside Home Assistant's 2 s
+deadline.
+
+In a test with two Voice PEs in one room, arrivals came 16–70 ms apart, and
+the farther one arrived first 3 times in 7. Back when a clearer run waited
+for the one being verified, those three took 416–490 ms to reach a verdict
+against about 290 ms otherwise.
+
+One info line per decision names every satellite, its clarity and how long
+after the first it arrived. That spread is what would justify holding the
+first run briefly, if nearer satellites turn out to arrive too late.
+
+The level is measured on the audio Home Assistant sends. From an ESPHome
+satellite that is the channel its speech-to-text asks for: the non-enhanced
+one for Home Assistant Cloud, which wants neither noise suppression nor
+automatic gain, and the enhanced one otherwise, whose gain control flattens
+how near the talker was.
+
 ## Where the command begins
 
 The detection is a poor place to start speech-to-text: the detector fires as
@@ -160,7 +201,8 @@ waiting rather than asking Home Assistant for anything.
 Every failure path accepts the detection: an app that is down, slow, confused,
 or has no model for the wake word. Wrongly accepting costs one unwanted
 command; wrongly refusing costs a device that no longer answers its name. Only
-a verifier that ran and said no refuses.
+a verifier that ran and said no refuses, or another satellite that heard the
+same wake word better and answers it.
 
 The same holds for the command's end. An app that stops answering mid-run
 leaves Home Assistant's own segmenter to find it, because one app going away
