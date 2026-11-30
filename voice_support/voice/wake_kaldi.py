@@ -149,9 +149,10 @@ class KaldiVerifier(Verifier):
                 wake_word, models[wake_word.model], self.config.train_dir, tools
             )
 
-        # One decoder for every wake word, where the models allow it: the
-        # acoustic model is nearly all of what a decoder costs resident, and
-        # it is the same one for all of them. Wake words from different
+        # One set of decoders for every wake word, where the models allow it:
+        # the acoustic model is nearly all of what a decoder costs resident,
+        # and it is the same one for all of them. The set is one process per
+        # decoder group (pool.SharedDecoder). Wake words from different
         # models keep their own, since the model is what is being shared.
         shared: dict[str, SharedDecoder] = {}
         if self.config.resident_decoders:

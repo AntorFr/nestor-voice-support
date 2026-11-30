@@ -223,49 +223,66 @@ class _DecoderProcess:
 
 
 class SharedView:
-    """One wake word's four graphs inside a process that holds more."""
+    """One wake word's four graphs inside processes that hold more."""
 
-    def __init__(self, process: "_DecoderProcess", wake_id: str) -> None:
-        self._process = process
+    def __init__(
+        self, processes: list[tuple["_DecoderProcess", tuple[str, ...]]], wake_id: str
+    ) -> None:
         self._wake_id = wake_id
-        self._names = tuple(f"{wake_id}_{tag}" for tag in GRAPH_TAGS)
+        self._parts = [
+            (process, tuple(f"{wake_id}_{tag}" for tag in tags))
+            for process, tags in processes
+        ]
 
     @property
     def running(self) -> bool:
-        return self._process.running
+        return all(process.running for process, _ in self._parts)
 
     async def decode_all(self, wav_path: Path) -> dict[str, DecodeResult]:
-        """Decode this wake word's graphs, and nobody else's."""
-        results = await self._process.decode(wav_path, self._names)
+        """Decode this wake word's graphs, and nobody else's: each process
+        its share of them, at the same time."""
+        parts = await asyncio.gather(
+            *(process.decode(wav_path, names) for process, names in self._parts)
+        )
         prefix = len(self._wake_id) + 1
-        return {name[prefix:]: value for name, value in results.items()}
+        return {
+            name[prefix:]: value for part in parts for name, value in part.items()
+        }
 
     async def stop(self) -> None:
-        """Nothing: the process is shared, and its owner stops it."""
+        """Nothing: the processes are shared, and their owner stops them."""
 
 
 class SharedDecoder:
-    """One process holding every wake word's graphs.
+    """One process per decoder group, each holding that group's graphs for
+    every wake word.
 
     The acoustic model is what costs memory, and it is identical for every
-    wake word, so holding one copy instead of one per wake word is most of
-    the app's resident size. A verification still decodes only its own four
-    graphs, which the daemon selects per request.
+    wake word, so each process holds one copy for all of them rather than one
+    per wake word. Splitting the four graphs over two processes costs a second
+    copy (about 90 MB) and buys the searches running side by side: on a Home
+    Assistant Green the decode's median went from 1080 to 766 ms, the slowest
+    tenth from 1660 to 1125 ms, with the same verdicts. A verification still
+    decodes only its own wake word's graphs, which the daemon selects per
+    request.
     """
 
-    def __init__(self, process: "_DecoderProcess") -> None:
-        self.process = process
+    def __init__(self, processes: list[tuple["_DecoderProcess", tuple[str, ...]]]) -> None:
+        self.processes = processes
+        """Each process, and the graph tags it holds for every wake word."""
 
     @property
     def running(self) -> bool:
-        return self.process.running
+        return all(process.running for process, _ in self.processes)
 
     def view(self, wake_id: str) -> SharedView:
-        """This wake word's handle on the shared process."""
-        return SharedView(self.process, wake_id)
+        """This wake word's handle on the shared processes."""
+        return SharedView(self.processes, wake_id)
 
     async def stop(self) -> None:
-        await self.process.stop()
+        await asyncio.gather(
+            *(process.stop() for process, _ in self.processes), return_exceptions=True
+        )
 
 
 async def maybe_start_shared_decoder(
@@ -275,7 +292,8 @@ async def maybe_start_shared_decoder(
     tools: SpeechTools,
     decoder: DecoderConfig | None = None,
 ) -> SharedDecoder | None:
-    """Start one decoder for every wake word, or None when unavailable."""
+    """Start the decoders every wake word shares: one process per group in
+    ``decoder.groups``. None when unavailable."""
     daemon_bin = Path(daemon_bin) if daemon_bin else DEFAULT_DAEMON_BIN
     decoder = decoder or DecoderConfig()
     if not daemon_bin.is_file():
@@ -287,32 +305,46 @@ async def maybe_start_shared_decoder(
         return None
 
     started = time.monotonic()
-    entries = tuple(
-        (f"{wake_id}_{tag}", tag, graph_dir)
-        for wake_id, graph_dir in graph_dirs.items()
-        for tag in GRAPH_TAGS
-    )
-    process = _DecoderProcess(daemon_bin, model, tools, decoder, entries)
+    processes = [
+        (
+            _DecoderProcess(
+                daemon_bin,
+                model,
+                tools,
+                decoder,
+                tuple(
+                    (f"{wake_id}_{tag}", tag, graph_dir)
+                    for wake_id, graph_dir in graph_dirs.items()
+                    for tag in group
+                ),
+            ),
+            group,
+        )
+        for group in decoder.groups
+    ]
     try:
-        await process.start()
+        await asyncio.gather(*(process.start() for process, _ in processes))
     except Exception:
         _LOGGER.exception(
-            "Shared resident decoder failed to start; falling back per wake word"
+            "Shared resident decoders failed to start; falling back per wake word"
         )
-        await process.stop()
+        await asyncio.gather(
+            *(process.stop() for process, _ in processes), return_exceptions=True
+        )
         return None
 
     _LOGGER.info(
-        "One resident decoder for %s (%d graphs; beam=%s max-active=%d "
+        "Resident decoders for %s: %s (%d graphs; beam=%s max-active=%d "
         "except %s; %.1f s)",
         ", ".join(graph_dirs),
-        len(entries),
+        " | ".join("+".join(group) for _, group in processes),
+        sum(len(process.entries) for process, _ in processes),
         decoder.beam,
         decoder.max_active,
         "/".join(sorted(UNCAPPED_GRAPHS)),
         time.monotonic() - started,
     )
-    return SharedDecoder(process)
+    return SharedDecoder(processes)
 
 
 class ResidentDecoder:
