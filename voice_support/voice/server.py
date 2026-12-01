@@ -24,7 +24,7 @@ from typing import Any
 
 from aiohttp import WSMsgType, web
 
-from . import arbitration, timing
+from . import arbitration, priority, timing
 from .arbitration import Arbiter
 from .protocol import (
     API_VERSION,
@@ -298,7 +298,12 @@ class _Run:
         # heard it best is verified first, and the rest only if it is not
         # the wake word after all (arbitration.py).
         key = start.satellite_id or f"run {id(self):x}"
-        utterance = self.arbiter.heard(key, phrase, await self._clarity(start))
+        clarity = await self._clarity(start)
+        utterance = self.arbiter.heard(key, phrase, clarity)
+        if clarity is not None:
+            # Verified beside another satellite, the one that heard it better
+            # goes first at the decoder and at Parakeet (priority.py).
+            priority.urgency.set(clarity)
         try:
             with timing.measure("waiting for its turn"):
                 turn = await self.arbiter.turn(utterance, key)

@@ -12,7 +12,7 @@ from aiohttp.test_utils import TestServer
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from voice import timing, vad  # noqa: E402
+from voice import priority, timing, vad  # noqa: E402
 from voice.protocol import (  # noqa: E402
     API_VERSION,
     RunStart,
@@ -415,6 +415,53 @@ def test_a_nearer_satellite_arriving_later_starts_at_once_and_answers():
     assert outcome(events["kitchen"]) == "wake-word-end"
     assert outcome(events["hall"]) == "answered_elsewhere"
     assert outcome(events["office"]) == "answered_elsewhere"
+
+
+class DecoderVerifier(SatelliteVerifier):
+    """Decodes under one lock, as the Kaldi decoder and Parakeet are taken:
+    records who got it in what order, and how urgent each was."""
+
+    def __init__(self, answers, decode=0.15):
+        super().__init__(answers, decode)
+        self.lock = priority.PriorityLock()
+        self.decoded = []
+        self.urgency = {}
+
+    async def verify(self, request, pcm_data, final):
+        self.seen.append(request.satellite_id)
+        self.urgency[request.satellite_id] = priority.urgency.get()
+        async with self.lock:
+            self.decoded.append(request.satellite_id)
+            await asyncio.sleep(self.decode)
+        return self.by_satellite[request.satellite_id]
+
+
+def test_the_nearer_of_two_waiting_for_the_decoder_goes_first():
+    """Both nearer ones start while the far one is being decoded, and the
+    nearest, though it came last, is decoded next."""
+    verifier = DecoderVerifier(
+        {
+            "hall": Verdict(accepted=True),
+            "office": Verdict(accepted=True),
+            "kitchen": Verdict(accepted=True),
+        }
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("hall", "okay nabu", wake(0.1)),
+                ("office", "okay nabu", wake(0.3)),
+                ("kitchen", "okay nabu", wake(1.0)),
+            ],
+        )
+    )
+
+    assert verifier.decoded == ["hall", "kitchen", "office"]
+    assert verifier.urgency["kitchen"] > verifier.urgency["office"] > verifier.urgency["hall"]
+    assert outcome(events["kitchen"]) == "wake-word-end"
+    assert outcome(events["office"]) == "answered_elsewhere"
+    assert outcome(events["hall"]) == "answered_elsewhere"
 
 
 def test_one_that_heard_it_worse_than_a_run_already_verifying_is_not_decoded():

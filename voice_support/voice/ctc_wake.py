@@ -31,6 +31,7 @@ import numpy as np
 from .ctc.model import CtcModel
 from .ctc.runtime import release_memory
 from .ctc.wake import LEAD, WakeConfig, WakeVerifier
+from .priority import PriorityLock
 from .timing import timed_lock
 from .wake_ratio import OVERRIDABLE, RatioVerdict, WakeRatio
 
@@ -162,7 +163,8 @@ class CtcWake:
             self._placers[wake_id] = WakeVerifier(
                 WakeConfig(wake.spellings, scoring="best"), model.vocab, "en"
             )
-        self._lock = asyncio.Lock()
+        # The clearest satellite's encodes first (priority.py).
+        self._lock = PriorityLock()
         self._working: set[asyncio.Task[Any]] = set()
 
     @classmethod
