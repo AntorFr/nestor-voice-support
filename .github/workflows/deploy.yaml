@@ -20,8 +20,26 @@ jobs:
       security-events: write
     uses: home-assistant/workflows/.github/workflows/app-ci.yaml@43290e4d60baf0ff53555e1766aa0d4ec5cb3a89 # v0.1.1
 
+  ha-version:
+    name: Home Assistant speaks the app's API
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out code from GitHub
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Home Assistant needs api_version to match exactly, so the oldest
+      # version config.yaml allows has to speak the app's API_VERSION.
+      - name: Check API_VERSION against the minimum Home Assistant
+        run: voice_support/script/check_ha_version
+
   deploy:
-    needs: ci
+    needs:
+      - ci
+      - ha-version
     permissions:
       contents: read
       id-token: write
