@@ -202,31 +202,43 @@ The Voice PE gives up on a verdict 2 s after it starts streaming, and the run
 reaches the app a little after that. On a Home Assistant Green (4x
 Cortex-A55), from the run's first audio to the verdict, over 81 recorded wake
 word windows with the 0.3 s after the detection arriving in real time: a
-median 0.81 s, 1.17 s for the slowest tenth, 1.69 s at most. The same windows
-took 1.32 s, 2.09 s and 3.16 s before the three changes below, and 18 of the
-81 took longer than 1.8 s.
+median 0.79 s, 0.86 s for the slowest tenth, 1.03 s at most. The same windows
+took 1.32 s, 2.09 s and 3.16 s before the changes below, and 18 of the 81
+took longer than 1.8 s.
 
-- **The Kaldi decode** is 0.5-1.1 s of that on the Green, and nearly all of it
-  is the four graph searches, not the neural net (about 70 ms). They run in
-  two processes, kw+bg and prefix+kwc, shared by every wake word
-  (`decoder.groups`): 30% less than one process, for about 85 MB more
-  resident (175 MB for the decoders on the Green).
-- **The confusable search** is capped at 1500 active states
-  (`decoder.confusable_max_active`) instead of none: 17% off the decode, and
-  of 787 near misses 95 accepted against 93 uncapped (110 at 700).
+- **The Kaldi decode** is about 0.26 s of that on the Green (0.44 s at most).
+  One process, shared by every wake word, runs the neural net once (about
+  70 ms) and each of the four graph searches in a thread of its own, keeping
+  only the best path rather than a lattice (Kaldi's `FasterDecoder`). In two
+  processes with lattices it took 0.57 s, and in one 0.82 s; costs and
+  alignments came out the same. The decoders take 90 MB resident.
+- **The searches are narrowed**: the confusable search is capped at 1500
+  active states (`decoder.confusable_max_active`) instead of none, 17% off;
+  the other three have a beam of 8 instead of 10 (`decoder.beam`), another
+  9%. The confusable search keeps a beam of 10 (`decoder.confusable_beam`):
+  at 8 it accepted 106 of 787 near misses, against 96.
 - **Parakeet's encoder**, about 0.34 s a slice on the Green, runs beside the
   decode rather than after it, for the second opinion's window and for
   placement's. Placement reads from 1.5 s before the detection, so it needs
   nothing from Kaldi until it scores.
+- **When two satellites are verified at once**, the one that heard the wake
+  word better goes first at the decoder and at Parakeet: it is the one that
+  answers. Two satellites 50 ms apart, the later one nearer: the nearer one's
+  verdict took a median 1.16 s, 1.32 s for the slowest tenth and 1.63 s at
+  most, against 1.42, 1.68 and 1.80 s in arrival order, and 1.64, 2.16 and
+  2.82 s before the decoder's threads.
 
 Tried and dropped, for changing nothing: compiling the decoder and Kaldi's
 search for the A55 (`-O3 -mcpu=cortex-a55`), a decoder typed for the graphs'
 `ConstFst`, and taking the best path without determinizing a lattice. The
 search is bound by memory, not by instructions. A 1.2 s window saved 7% and
 changed 305 of 7,042 verdicts both ways; the confusables were measured
-against 1.4 s.
+against 1.4 s. Also dropped: a `max_active` below 500 (300 refused 0.2% more
+wake words, 200 0.8% more), splitting the confusables across graphs searched
+side by side (slower: each repeats the filler loop), and two copies of the
+decoder for two satellites (the Green's four cores are already busy).
 
-On a desktop x86 the decode is about 60 ms, and an accepted wake word waits
+On a desktop x86 the decode is about 20 ms, and an accepted wake word waits
 mostly for the 0.3 s past the detection that placement reads.
 
 ## Failing open
