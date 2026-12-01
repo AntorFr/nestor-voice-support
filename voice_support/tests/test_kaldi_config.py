@@ -6,11 +6,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from voice.kaldi import pool  # noqa: E402
-from voice.kaldi.config import ConfigError, DecoderConfig, load_config  # noqa: E402
+from voice.kaldi.config import ConfigError, DecoderConfig  # noqa: E402
 
 WAKE_YAML = Path(__file__).parent.parent / "wake.yaml"
 
@@ -51,7 +52,8 @@ def test_a_cap_below_the_others_is_refused(cap):
 
 
 def test_the_shipped_config_sets_it():
-    decoder = load_config(WAKE_YAML).decoder
+    # The decoder section alone: the whole config wants the model in place.
+    decoder = DecoderConfig.from_dict(yaml.safe_load(WAKE_YAML.read_text())["decoder"])
     assert decoder.confusable_max_active == 1500
     assert (decoder.beam, decoder.confusable_beam) == (8.0, 10.0)
     assert decoder.groups == (("kw", "bg", "prefix", "kwc"),)
