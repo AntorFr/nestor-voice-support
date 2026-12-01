@@ -56,40 +56,44 @@ resident_decoders: true
 # dominates (on a Pi 4 the acoustic model costs ~95 ms, the four searches
 # 200-500 ms each). Narrowing the search is the second big latency knob.
 #
-# max_active is NOT applied to the confusable graph, whatever you set here --
-# capping it prunes the rival hypothesis that graph exists to find and
-# silently accepts false positives. See README "Performance".
+# beam and max_active are NOT applied to the confusable graph, whatever you
+# set here -- narrowing it prunes the rival hypothesis that graph exists to
+# find and silently accepts false positives. It has confusable_beam and
+# confusable_max_active (0: no cap) instead, which may not be set below beam
+# and max_active. Of 787 near misses the detector fired on, the app accepted
+# 93 uncapped, 95 at 1500 and 110 at 700, and 106 with a confusable_beam of
+# 8; of 6,250 real wake words 92.4% uncapped, 92.5% at 1500. At 1500 the
+# decode on a Home Assistant Green is 17% faster (voice/kaldi/config.py).
 #
-# Set beam: 12.0 and max_active: 2147483647 to restore Kaldi's unnarrowed
-# search; it was measured to give identical costs, alignments, split points
-# and verdicts to these values, at ~1.3x the latency.
+# A beam of 8 for the other three graphs took another 9% off on the Green,
+# and changed no more verdicts than running the same setup twice does.
+#
+# Set beam and confusable_beam to 12.0 and max_active to 2147483647 to
+# restore Kaldi's unnarrowed search; against a beam of 10 it was measured to
+# give identical costs, alignments, split points and verdicts, at ~1.3x the
+# latency.
 decoder:
-  beam: 10.0
+  beam: 8.0
   max_active: 700
+  confusable_beam: 10.0
+  confusable_max_active: 1500
   lattice_beam: 1.0
 
   # How the four graphs are shared out between resident decoder processes.
   # Graphs in one process share that process's acoustic pass (identical for
-  # all of them); graphs in different processes run concurrently. So this
-  # trades duplicated neural-net work against parallelism, and neither
-  # extreme wins. Measured on a Pi 4 (4 cores, 1.4 s window):
+  # all of them), and each graph's search runs in a thread of its own, so
+  # the four searches already run side by side in one process. Graphs in
+  # different processes repeat the acoustic pass and hold another copy of
+  # the model (about 90 MB). On a Home Assistant Green (4x Cortex-A55), one
+  # okay nabu window took a median 283 ms and 410 ms for the slowest tenth
+  # in one process, 323 and 466 ms split as [[kw, bg], [prefix, kwc]]
+  # (both with a beam of 10).
   #
-  #   [[kw, bg, prefix, kwc]]        473 ms    88 MB
-  #   [[kw], [bg], [prefix], [kwc]]  382 ms   350 MB
-  #   [[kw, bg], [prefix, kwc]]      359 ms   176 MB   <- default
-  #
-  # Every graph must appear exactly once. On a machine with more cores than
-  # this, one graph per process is faster.
-  #
-  # This only applies when the one decoder for every wake word cannot be
-  # started, which is the usual arrangement: that one holds every wake
-  # word's graphs and decodes the four its request names, so the acoustic
-  # model -- nearly all of what a decoder costs resident -- is held once
-  # rather than once per wake word per group. Measured here on three wake
-  # words: 142 MB against 572 MB, 119 ms against 82 ms.
+  # Every graph must appear exactly once. The decoders are shared by every
+  # wake word: one process per group, each holding that group's graphs for
+  # all of them and decoding the ones a request names.
   groups:
-    - [kw, bg]
-    - [prefix, kwc]
+    - [kw, bg, prefix, kwc]
 
 models:
   en_US-rhasspy:

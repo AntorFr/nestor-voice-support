@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Wake words are verified in well under half the time on slower machines, so
+  a satellite no longer runs into the Voice PE's own 2 s deadline for a
+  verdict and gives up on a real wake word. On a Home Assistant Green, 81
+  recorded wake words took a median 0.79 s instead of 1.32 s, and 0.86 s
+  instead of 2.09 s for the slowest tenth; 18 of them took over 1.8 s
+  before, none now. The Kaldi decode searches its four graphs side by side,
+  keeping only the best path of each; its search for confusables has a cap
+  of 1500 active states instead of none, and the other searches are a
+  little narrower; and Parakeet places the wake word while Kaldi is still
+  deciding. The decoders take no more memory than before, about 90 MB.
+- When two satellites hear one wake word at once, the one that heard it
+  better is decoded first, and Parakeet checks it first. On a Home
+  Assistant Green, with the nearer one 50 ms behind the other, it answered
+  in a median 1.16 s and in at most 1.63 s, against 1.42 s and 1.80 s in
+  the order they arrived. The other satellite is told another one answered
+  as soon as it does, instead of when its own check is over, and finding
+  the end of the command no longer holds up the app while it does: on a
+  Green, both together had made the farther satellite miss its 2 s and show
+  a red ring.
 - "Okay Nabu" is accepted as "NAB-oo", "NAH-boo" or "nuh-BOO", and no longer
   refused as the made-up rivals "naboo", "nahbu", "nabou" and "nabby". British
   speakers were refused a third of the time, mostly as `confusable: 'naboo'`

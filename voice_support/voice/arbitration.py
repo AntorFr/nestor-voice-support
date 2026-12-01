@@ -25,6 +25,12 @@ it), the next clearest still waiting is verified -- unless the one that
 refused heard it clearly better (``STANDS``): then its refusal stands, and
 none answers. A satellite farther off hears the command worse too.
 
+Once the utterance is decided, a run still being verified is told at once
+(``decided_elsewhere``) rather than when its own verification ends: the
+clearer run's decode and encodes go ahead of its own (priority.py), so its
+own verdict can come after the satellite's deadline, and it would no longer
+change what the run is told.
+
 Every wait ends by ``TURN_WAIT`` after the run arrived, inside Home
 Assistant's own deadline for a verdict (2 s), past which it accepts the
 detection unverified. A run still waiting for its turn then gives way, since
@@ -262,6 +268,21 @@ class Arbiter:
                 # one has the wake word and nobody else does yet.
                 self._choose(utterance, heard)
             return utterance.winner == key
+
+    async def decided_elsewhere(self, utterance: Utterance, key: str) -> None:
+        """Return once the utterance is decided for another run: a satellite
+        that heard the wake word better answers, or a refusal stands for
+        all. This run's own verdict then changes nothing."""
+        async with utterance.changed:
+            await utterance.changed.wait_for(
+                lambda: utterance.decided and utterance.winner != key
+            )
+
+    def concede(self, utterance: Utterance, key: str) -> None:
+        """This run stops being verified: it was decided elsewhere."""
+        heard = utterance.heard[key]
+        if heard.state in ALIVE and utterance.winner != key:
+            heard.state = State.LOST
 
     def leave(self, utterance: Utterance, key: str) -> None:
         """This run is over. One not yet decided drops out, and the turn

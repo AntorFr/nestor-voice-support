@@ -14,6 +14,14 @@ which is only where a threshold was crossed; Parakeet's CTC head, once it is
 loaded (``ctc_wake``), places it better still, and gives a second opinion on
 a `prefix` or `last` refusal.
 
+What Parakeet reads does not depend on Kaldi's answer -- the second opinion's
+window ends at the detection, and placement reads from a fixed distance
+before it -- so its encoder runs beside the Kaldi decode rather than after it,
+and only the scoring waits for the verdict. On a Home Assistant Green that
+took an accepted wake word from a median 999 ms to 752 ms, and one refused
+then overturned from 1334 ms to 827 ms. Work the verdict turns out not to
+need is dropped if it has not started.
+
 The decoding itself is vendored in ``kaldi/`` rather than depended on. What
 this module adds is the app's shape around it: the graphs and the resident
 decoders brought up once at startup, the retry, the second opinion and the
@@ -73,11 +81,11 @@ from .verify import (
     VerifyRequest,
 )
 
-from .ctc_wake import KALDI_LEAD
+from .ctc_wake import KALDI_LEAD, PLACE_BEFORE_SECONDS
 from .wake_ratio import OVERRIDABLE
 
 if TYPE_CHECKING:
-    from .ctc_wake import CtcWake
+    from .ctc_wake import CtcWake, Encoded
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -95,6 +103,14 @@ was calibrated on."""
 DECODES_KEPT = 16
 """Windows whose decodes are remembered, for a verifier asked again once more
 audio has arrived."""
+
+ENCODINGS_KEPT = 8
+"""Slices whose Parakeet encodings are remembered, for the same reason."""
+
+OPINION = "Parakeet second opinion"
+PLACEMENT = "Parakeet boundary placement"
+
+BYTE_RATE = SAMPLE_RATE * SAMPLE_WIDTH
 
 class KaldiVerifier(Verifier):
     """The vendored decoder, with one decode per configured wake word.
@@ -124,6 +140,8 @@ class KaldiVerifier(Verifier):
         self._shared: list[SharedDecoder] = []
         self._decoding: set[asyncio.Task[VerifyResult]] = set()
         self._decoded: dict[tuple[str, bytes], VerifyResult] = {}
+        self._in_flight: dict[tuple[str, bytes], asyncio.Task[VerifyResult]] = {}
+        self._encodings: dict[tuple[str, bytes], asyncio.Task[Encoded]] = {}
         self.ctc: CtcWake | None = None
         """Parakeet's CTC head, once it is downloaded and loaded."""
 
@@ -149,9 +167,10 @@ class KaldiVerifier(Verifier):
                 wake_word, models[wake_word.model], self.config.train_dir, tools
             )
 
-        # One decoder for every wake word, where the models allow it: the
-        # acoustic model is nearly all of what a decoder costs resident, and
-        # it is the same one for all of them. Wake words from different
+        # One set of decoders for every wake word, where the models allow it:
+        # the acoustic model is nearly all of what a decoder costs resident,
+        # and it is the same one for all of them. The set is one process per
+        # decoder group (pool.SharedDecoder). Wake words from different
         # models keep their own, since the model is what is being shared.
         shared: dict[str, SharedDecoder] = {}
         if self.config.resident_decoders:
@@ -207,7 +226,53 @@ class KaldiVerifier(Verifier):
 
         start, end = self._window(request, len(pcm))
         tail = ms_to_bytes(TAIL_MS)
-        result = await self._decode(wake.id, pcm[start:end])
+        ctc = self.ctc if (self.ctc is not None and self.ctc.knows(wake.id)) else None
+        may_place = ctc is not None and self.split == SPLIT_PLACED
+        has_tail = len(pcm) >= end + tail or final
+
+        # Parakeet's encoder, beside the decode rather than after it: the
+        # second opinion's window now, placement's once the audio past the
+        # detection is in. Whether either is needed is Kaldi's to say.
+        speculative: list[asyncio.Task[Encoded]] = []
+        if ctc is not None:
+            if opinion_pcm := self._opinion_pcm(pcm, end):
+                speculative.append(self._encode(ctc, OPINION, opinion_pcm))
+            if may_place and has_tail:
+                speculative.append(self._encode(ctc, PLACEMENT, self._placement_pcm(pcm, end)))
+
+        decoding = self._background(self._decode(wake.id, pcm[start:end]))
+        if may_place and not has_tail:
+            # Placement will need the audio past the detection. If Kaldi has
+            # not answered by the time it should be here, fetch it now, so
+            # that placement's encoder starts while the decode is running.
+            missing_ms = TAIL_MS - bytes_to_ms(len(pcm) - end)
+            done, _ = await asyncio.wait({decoding}, timeout=max(0, missing_ms) / 1000)
+            if not done:
+                return MoreAudio(ms=missing_ms)
+
+        try:
+            verdict = await self._judged(
+                wake.id, pcm, final, start, end, await asyncio.shield(decoding), ctc
+            )
+        except BaseException:
+            self._drop(speculative)
+            raise
+        if isinstance(verdict, Verdict):
+            self._drop(speculative)
+        return verdict
+
+    async def _judged(
+        self,
+        wake_id: str,
+        pcm: bytes,
+        final: bool,
+        start: int,
+        end: int,
+        result: VerifyResult,
+        ctc: CtcWake | None,
+    ) -> Verdict | MoreAudio:
+        """The verdict, once Kaldi has decoded the window."""
+        tail = ms_to_bytes(TAIL_MS)
         if result.error is not None:
             return self._unverified(result)
         offset = start
@@ -221,11 +286,10 @@ class KaldiVerifier(Verifier):
                 return MoreAudio(ms=TAIL_MS - bytes_to_ms(len(pcm) - end))
             # A satellite that stopped streaming is judged on what there is.
             if len(pcm) >= end + tail:
-                retry = await self._decode(wake.id, pcm[start + tail : end + tail])
+                retry = await self._decode(wake_id, pcm[start + tail : end + tail])
                 if (retry.error is None) and (retry.accepted or (retry.split is not None)):
                     result, offset = retry, start + tail
 
-        ctc = self.ctc if (self.ctc is not None and self.ctc.knows(wake.id)) else None
         second_opinion = (
             ctc is not None and (not result.accepted) and result.rejected_by in OVERRIDABLE
         )
@@ -242,11 +306,17 @@ class KaldiVerifier(Verifier):
         verdict = self._verdict(result, offset)
         if second_opinion:
             assert ctc is not None
+            # The window the encoder started on, unless the retry moved it.
             window_end = offset + (end - start)
-            opinion = await ctc.second_opinion(
-                wake.id,
-                result.rejected_by,
-                pcm[max(0, window_end - ms_to_bytes(RATIO_WINDOW_MS)) : window_end],
+            opinion_pcm = self._opinion_pcm(pcm, window_end)
+            opinion = (
+                await ctc.second_opinion(
+                    wake_id,
+                    result.rejected_by,
+                    await asyncio.shield(self._encode(ctc, OPINION, opinion_pcm)),
+                )
+                if opinion_pcm
+                else None
             )
             if opinion is not None:
                 verdict.detail["second_opinion"] = {
@@ -260,9 +330,7 @@ class KaldiVerifier(Verifier):
                         verdict, accepted=True, reason=f"overturned_{result.rejected_by}"
                     )
         if verdict.accepted and result.split is not None:
-            verdict = await self._boundary(
-                verdict, wake.id, result, offset, pcm[: end + tail], ctc
-            )
+            verdict = await self._boundary(verdict, wake_id, result, offset, pcm, end, ctc)
         return verdict
 
     # ------------------------------------------------------------------
@@ -291,9 +359,11 @@ class KaldiVerifier(Verifier):
         result: VerifyResult,
         offset: int,
         pcm: bytes,
+        end: int,
         ctc: CtcWake | None,
     ) -> Verdict:
-        """Where speech-to-text should start, for an accepted wake word."""
+        """Where speech-to-text should start, for an accepted wake word.
+        ``end`` is the detection, in bytes into ``pcm``."""
         if self.split == SPLIT_NONE:
             return verdict
         assert result.split is not None
@@ -305,8 +375,11 @@ class KaldiVerifier(Verifier):
             # The CTC head is not there yet (or knows no such wake word).
             return replace(verdict, wake_word_audio_ms=round((kaldi_end + KALDI_LEAD) * 1000))
 
-        wake_start = None if result.wake_start is None else offset_s + result.wake_start
-        placed, spelled = await ctc.place(wake_id, pcm, wake_start, kaldi_end)
+        placement_pcm = self._placement_pcm(pcm, end)
+        encoded = await asyncio.shield(self._encode(ctc, PLACEMENT, placement_pcm))
+        placed, spelled = await ctc.place(
+            wake_id, encoded, self._placement_start(end) / BYTE_RATE, kaldi_end
+        )
         verdict.detail["placed_ms"] = round(placed * 1000)
         verdict.detail["placed_as"] = spelled
         return replace(verdict, wake_word_audio_ms=round(placed * 1000))
@@ -316,7 +389,8 @@ class KaldiVerifier(Verifier):
 
     async def _decode(self, wake_id: str, window: bytes) -> VerifyResult:
         # A verifier asked to wait for more audio is asked again with all of
-        # it, and decodes the same windows: those are remembered.
+        # it, and decodes the same windows: those are remembered, and one
+        # still being decoded is waited for rather than started again.
         key = (wake_id, hashlib.blake2b(window, digest_size=16).digest())
         if (known := self._decoded.get(key)) is not None:
             return known
@@ -324,9 +398,13 @@ class KaldiVerifier(Verifier):
         # given up halfway leaves its answer to be read by the next request as
         # its own, and deletes the file it was still to read. The run that
         # wanted it may be cancelled; the decode runs to its end regardless.
-        task = asyncio.ensure_future(self._decode_window(wake_id, window))
-        self._decoding.add(task)
-        task.add_done_callback(self._decoding.discard)
+        task = self._in_flight.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._decode_window(wake_id, window))
+            self._in_flight[key] = task
+            self._decoding.add(task)
+            task.add_done_callback(self._decoding.discard)
+            task.add_done_callback(lambda _task: self._in_flight.pop(key, None))
         result = await asyncio.shield(task)
         if result.error is None:
             self._decoded[key] = result
@@ -343,6 +421,53 @@ class KaldiVerifier(Verifier):
                 wav_file.setframerate(SAMPLE_RATE)
                 wav_file.writeframes(window)
             return await self._decodes[wake_id].verify(Path(temp.name))
+
+    def _background(self, coro) -> asyncio.Task:
+        """``coro`` as a task the verifier keeps hold of, so that one it
+        returns without waiting for runs on and is found again."""
+        task = asyncio.ensure_future(coro)
+        self._decoding.add(task)
+        task.add_done_callback(self._decoding.discard)
+        task.add_done_callback(_retrieve)
+        return task
+
+    def _encode(self, ctc: CtcWake, stage: str, pcm: bytes) -> asyncio.Task[Encoded]:
+        """Parakeet's encoder over ``pcm``: started now, or already under way
+        or done for the same audio."""
+        key = (stage, hashlib.blake2b(pcm, digest_size=16).digest())
+        task = self._encodings.get(key)
+        if task is None or task.cancelled():
+            task = asyncio.ensure_future(ctc.encode(stage, pcm))
+            task.add_done_callback(_retrieve)
+            self._encodings[key] = task
+            while len(self._encodings) > ENCODINGS_KEPT:
+                old = self._encodings.pop(next(iter(self._encodings)))
+                if not old.done():
+                    old.cancel()
+        return task
+
+    @staticmethod
+    def _drop(tasks: list[asyncio.Task[Encoded]]) -> None:
+        """Encodings the verdict did not need: one that has not reached the
+        model never will, and one that has finishes holding it (ctc_wake)."""
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+    @staticmethod
+    def _opinion_pcm(pcm: bytes, window_end: int) -> bytes:
+        """The second opinion's window: the pre-roll it was calibrated on,
+        ending where Kaldi's did."""
+        return pcm[max(0, window_end - ms_to_bytes(RATIO_WINDOW_MS)) : window_end]
+
+    @staticmethod
+    def _placement_start(end: int) -> int:
+        return max(0, end - ms_to_bytes(PLACE_BEFORE_SECONDS * 1000))
+
+    def _placement_pcm(self, pcm: bytes, end: int) -> bytes:
+        """Placement's audio: from ``PLACE_BEFORE_SECONDS`` before the
+        detection to ``TAIL_MS`` past it, or as far as there is."""
+        return pcm[self._placement_start(end) : end + ms_to_bytes(TAIL_MS)]
 
     @staticmethod
     def _ran_into_edge(result: VerifyResult, window_bytes: int) -> bool:
@@ -381,3 +506,10 @@ class KaldiVerifier(Verifier):
             else None,
             detail=detail,
         )
+
+
+def _retrieve(task: asyncio.Task) -> None:
+    """Read a finished task's error, so that one nobody waited for is not
+    reported as never retrieved."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _LOGGER.debug("Background verification work failed: %r", error)

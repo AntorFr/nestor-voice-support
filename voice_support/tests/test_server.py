@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +13,7 @@ from aiohttp.test_utils import TestServer
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from voice import timing, vad  # noqa: E402
+from voice import priority, timing, vad  # noqa: E402
 from voice.protocol import (  # noqa: E402
     API_VERSION,
     RunStart,
@@ -417,6 +418,98 @@ def test_a_nearer_satellite_arriving_later_starts_at_once_and_answers():
     assert outcome(events["office"]) == "answered_elsewhere"
 
 
+class DecoderVerifier(SatelliteVerifier):
+    """Decodes under one lock, as the Kaldi decoder and Parakeet are taken:
+    records who got it in what order, and how urgent each was."""
+
+    def __init__(self, answers, decode=0.15):
+        super().__init__(answers, decode)
+        self.lock = priority.PriorityLock()
+        self.decoded = []
+        self.urgency = {}
+
+    async def verify(self, request, pcm_data, final):
+        self.seen.append(request.satellite_id)
+        self.urgency[request.satellite_id] = priority.urgency.get()
+        async with self.lock:
+            self.decoded.append(request.satellite_id)
+            await asyncio.sleep(self.decode)
+        return self.by_satellite[request.satellite_id]
+
+
+def test_the_nearer_of_two_waiting_for_the_decoder_goes_first():
+    """Both nearer ones start while the far one is being decoded, and the
+    nearest, though it came last, is decoded next."""
+    verifier = DecoderVerifier(
+        {
+            "hall": Verdict(accepted=True),
+            "office": Verdict(accepted=True),
+            "kitchen": Verdict(accepted=True),
+        }
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("hall", "okay nabu", wake(0.1)),
+                ("office", "okay nabu", wake(0.3)),
+                ("kitchen", "okay nabu", wake(1.0)),
+            ],
+        )
+    )
+
+    assert verifier.decoded == ["hall", "kitchen", "office"]
+    assert verifier.urgency["kitchen"] > verifier.urgency["office"] > verifier.urgency["hall"]
+    assert outcome(events["kitchen"]) == "wake-word-end"
+    assert outcome(events["office"]) == "answered_elsewhere"
+    assert outcome(events["hall"]) == "answered_elsewhere"
+
+
+class SlowFarVerifier(SatelliteVerifier):
+    """Takes as long as told for each satellite, and records whose
+    verification was given up."""
+
+    def __init__(self, answers, seconds):
+        super().__init__(answers)
+        self.seconds = seconds
+        self.given_up = []
+
+    async def verify(self, request, pcm_data, final):
+        self.seen.append(request.satellite_id)
+        try:
+            await asyncio.sleep(self.seconds[request.satellite_id])
+        except asyncio.CancelledError:
+            self.given_up.append(request.satellite_id)
+            raise
+        return self.by_satellite[request.satellite_id]
+
+
+def test_one_still_being_verified_is_told_as_soon_as_a_nearer_one_answers(caplog):
+    """The hall arrived first and is still being verified -- behind the
+    kitchen at the decoder and at Parakeet -- when the kitchen answers. It is
+    told then, not when its own verification ends, which on a Green came
+    after the satellite's 2 s deadline."""
+    caplog.set_level("INFO", logger="voice")
+    verifier = SlowFarVerifier(
+        {"hall": Verdict(accepted=True), "kitchen": Verdict(accepted=True)},
+        {"hall": 5.0, "kitchen": 0.1},
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("hall", "okay nabu", wake(0.1)),
+                ("kitchen", "okay nabu", wake(1.0)),
+            ],
+        )
+    )
+
+    assert outcome(events["kitchen"]) == "wake-word-end"
+    assert outcome(events["hall"]) == "answered_elsewhere"
+    assert verifier.given_up == ["hall"]
+    assert "hall: okay nabu: rejected (answered_elsewhere) while being verified" in caplog.text
+
+
 def test_one_that_heard_it_worse_than_a_run_already_verifying_is_not_decoded():
     verifier = SatelliteVerifier(
         {
@@ -536,6 +629,50 @@ def test_speech_and_silence_are_reported(monkeypatch):
     # they count the wake word too
     assert events[1]["timestamp"] == WAKE_MS + 200
     assert events[2]["timestamp"] == WAKE_MS + 1300
+
+
+class SlowDetector(ScriptedDetector):
+    """Takes as long over each chunk as Silero and microVAD did on a busy
+    Green, and more."""
+
+    def __call__(self, chunk):
+        time.sleep(0.005)
+        return super().__call__(chunk)
+
+
+def test_endpointing_leaves_the_app_free_to_answer_others(monkeypatch):
+    """The command audio that arrived while the wake word was verified is
+    judged in one go. On the event loop that held up every other run: on a
+    Green, the satellite that heard the wake word worse was told another
+    answered only after its own 2 s were up."""
+    monkeypatch.setattr(
+        vad, "make_detector", lambda gain=1.0: SlowDetector([1.0] * 30 + [0.0])
+    )
+
+    async def endpoint_while_ticking():
+        loop = asyncio.get_running_loop()
+        gaps, ticking = [], True
+
+        async def ticker():
+            last = loop.time()
+            while ticking:
+                await asyncio.sleep(0.005)
+                gaps.append(loop.time() - last)
+                last = loop.time()
+
+        tick = asyncio.ensure_future(ticker())
+        start = RunStart(
+            wake_word_phrase="okay nabu", wake_word_audio_ms=WAKE_MS, silence_seconds=0.7
+        )
+        # All there at once: 130 chunks, 0.65 s of judging, before it ends
+        events = await _run(FakeVerifier([Verdict(accepted=True)]), start=start, command_ms=2000)
+        ticking = False
+        await tick
+        return events, max(gaps)
+
+    events, longest = run(endpoint_while_ticking())
+    assert events[-1]["type"] == "stt-vad-end"
+    assert longest < 0.15
 
 
 def test_nothing_said_still_ends_the_command(monkeypatch):

@@ -6,9 +6,10 @@ process spawn plus a model load per graph.
 
 Graphs sharing a process share that process's acoustic pass -- the nnet3
 forward pass is identical for all of them, since they score the same audio
-against different grammars. Graphs in different processes run concurrently.
-`decoder.groups` sets the split; see DEFAULT_GROUPS in config.py for what the
-trade costs, measured.
+against different grammars -- and each graph's search runs in a thread of its
+own (decoderd/verify_decoderd.cc). `decoder.groups` can split the graphs
+across processes, which repeats the acoustic pass; see DEFAULT_GROUPS in
+config.py for what that costs, measured.
 
 Build the daemon once per machine:
 
@@ -25,6 +26,7 @@ import logging
 import time
 from pathlib import Path
 
+from ..priority import PriorityLock
 from ..timing import timed_lock
 from .config import UNCAPPED_GRAPHS, DecoderConfig
 from .kaldi import FRAME_SHIFT, BestCost, CtmWord, SpeechTools, read_words_txt
@@ -65,8 +67,10 @@ class _DecoderProcess:
         self.tags = tuple(name for name, _, _ in entries)
         self.proc: asyncio.subprocess.Process | None = None
         self._id_to_word: dict[str, dict[str, str]] = {}
-        self._lock = asyncio.Lock()
+        # The clearest satellite's decode first (priority.py).
+        self._lock = PriorityLock()
         self._restart = False
+        self._stderr: asyncio.Task[None] | None = None
 
     @property
     def running(self) -> bool:
@@ -76,11 +80,13 @@ class _DecoderProcess:
         args: list[str] = [
             f"--config={self.model.online_conf}",
             "--acoustic-scale=1.0",
-            # One search config for every graph, except that max_active must
-            # not reach the confusable graph; the daemon applies the same rule
-            # the Python side does.
+            # One search config for every graph, except that max_active and
+            # beam must not reach the confusable graph; the daemon applies the
+            # same rule the Python side does.
             *self.decoder.args(GRAPH_TAGS[0]),
             "--frame-subsampling-factor=3",
+            f"--uncapped-max-active={self.decoder.confusable_max_active}",
+            f"--uncapped-beam={self.decoder.confusable_beam}",
             # By the names the daemon knows them by: it matches these against
             # the tags it was given, and a confusable graph it fails to
             # recognize here is capped, which silently accepts false wakes.
@@ -136,6 +142,7 @@ class _DecoderProcess:
             )
 
         self.proc = proc
+        self._stderr = asyncio.ensure_future(_log_stderr(proc))
 
     async def decode(
         self, wav_path: Path, tags: tuple[str, ...] | None = None
@@ -207,6 +214,12 @@ class _DecoderProcess:
             self.proc.kill()
         self.proc = None
         self._restart = True
+        self._stop_reading()
+
+    def _stop_reading(self) -> None:
+        if self._stderr is not None:
+            self._stderr.cancel()
+            self._stderr = None
 
     async def stop(self) -> None:
         self._restart = False
@@ -220,52 +233,88 @@ class _DecoderProcess:
             except (asyncio.TimeoutError, ProcessLookupError, OSError):
                 self.proc.kill()
         self.proc = None
+        self._stop_reading()
+
+
+async def _log_stderr(proc: asyncio.subprocess.Process) -> None:
+    """What Kaldi says on stderr, at debug.
+
+    Read for as long as the process runs, because nobody reading it is worse
+    than noise: once the pipe's 64 KB are full, the daemon blocks on its next
+    warning in the middle of a decode, and every decode after that times out.
+    One warning per decode fills it in about 125 decodes.
+    """
+    if proc.stderr is None:
+        return
+    while True:
+        try:
+            line = await proc.stderr.readline()
+        except ValueError:  # a line longer than the stream's buffer
+            line = await proc.stderr.read(65536)
+        if not line:
+            return
+        _LOGGER.debug("Kaldi: %s", line.decode(errors="replace").rstrip())
 
 
 class SharedView:
-    """One wake word's four graphs inside a process that holds more."""
+    """One wake word's four graphs inside processes that hold more."""
 
-    def __init__(self, process: "_DecoderProcess", wake_id: str) -> None:
-        self._process = process
+    def __init__(
+        self, processes: list[tuple["_DecoderProcess", tuple[str, ...]]], wake_id: str
+    ) -> None:
         self._wake_id = wake_id
-        self._names = tuple(f"{wake_id}_{tag}" for tag in GRAPH_TAGS)
+        self._parts = [
+            (process, tuple(f"{wake_id}_{tag}" for tag in tags))
+            for process, tags in processes
+        ]
 
     @property
     def running(self) -> bool:
-        return self._process.running
+        return all(process.running for process, _ in self._parts)
 
     async def decode_all(self, wav_path: Path) -> dict[str, DecodeResult]:
-        """Decode this wake word's graphs, and nobody else's."""
-        results = await self._process.decode(wav_path, self._names)
+        """Decode this wake word's graphs, and nobody else's: each process
+        its share of them, at the same time."""
+        parts = await asyncio.gather(
+            *(process.decode(wav_path, names) for process, names in self._parts)
+        )
         prefix = len(self._wake_id) + 1
-        return {name[prefix:]: value for name, value in results.items()}
+        return {
+            name[prefix:]: value for part in parts for name, value in part.items()
+        }
 
     async def stop(self) -> None:
-        """Nothing: the process is shared, and its owner stops it."""
+        """Nothing: the processes are shared, and their owner stops them."""
 
 
 class SharedDecoder:
-    """One process holding every wake word's graphs.
+    """One process per decoder group, each holding that group's graphs for
+    every wake word.
 
     The acoustic model is what costs memory, and it is identical for every
-    wake word, so holding one copy instead of one per wake word is most of
-    the app's resident size. A verification still decodes only its own four
-    graphs, which the daemon selects per request.
+    wake word, so each process holds one copy for all of them rather than one
+    per wake word: about 90 MB on a Home Assistant Green for the default
+    single process, which searches the four graphs side by side. A
+    verification decodes only its own wake word's graphs, which the daemon
+    selects per request.
     """
 
-    def __init__(self, process: "_DecoderProcess") -> None:
-        self.process = process
+    def __init__(self, processes: list[tuple["_DecoderProcess", tuple[str, ...]]]) -> None:
+        self.processes = processes
+        """Each process, and the graph tags it holds for every wake word."""
 
     @property
     def running(self) -> bool:
-        return self.process.running
+        return all(process.running for process, _ in self.processes)
 
     def view(self, wake_id: str) -> SharedView:
-        """This wake word's handle on the shared process."""
-        return SharedView(self.process, wake_id)
+        """This wake word's handle on the shared processes."""
+        return SharedView(self.processes, wake_id)
 
     async def stop(self) -> None:
-        await self.process.stop()
+        await asyncio.gather(
+            *(process.stop() for process, _ in self.processes), return_exceptions=True
+        )
 
 
 async def maybe_start_shared_decoder(
@@ -275,7 +324,8 @@ async def maybe_start_shared_decoder(
     tools: SpeechTools,
     decoder: DecoderConfig | None = None,
 ) -> SharedDecoder | None:
-    """Start one decoder for every wake word, or None when unavailable."""
+    """Start the decoders every wake word shares: one process per group in
+    ``decoder.groups``. None when unavailable."""
     daemon_bin = Path(daemon_bin) if daemon_bin else DEFAULT_DAEMON_BIN
     decoder = decoder or DecoderConfig()
     if not daemon_bin.is_file():
@@ -287,32 +337,48 @@ async def maybe_start_shared_decoder(
         return None
 
     started = time.monotonic()
-    entries = tuple(
-        (f"{wake_id}_{tag}", tag, graph_dir)
-        for wake_id, graph_dir in graph_dirs.items()
-        for tag in GRAPH_TAGS
-    )
-    process = _DecoderProcess(daemon_bin, model, tools, decoder, entries)
+    processes = [
+        (
+            _DecoderProcess(
+                daemon_bin,
+                model,
+                tools,
+                decoder,
+                tuple(
+                    (f"{wake_id}_{tag}", tag, graph_dir)
+                    for wake_id, graph_dir in graph_dirs.items()
+                    for tag in group
+                ),
+            ),
+            group,
+        )
+        for group in decoder.groups
+    ]
     try:
-        await process.start()
+        await asyncio.gather(*(process.start() for process, _ in processes))
     except Exception:
         _LOGGER.exception(
-            "Shared resident decoder failed to start; falling back per wake word"
+            "Shared resident decoders failed to start; falling back per wake word"
         )
-        await process.stop()
+        await asyncio.gather(
+            *(process.stop() for process, _ in processes), return_exceptions=True
+        )
         return None
 
     _LOGGER.info(
-        "One resident decoder for %s (%d graphs; beam=%s max-active=%d "
-        "except %s; %.1f s)",
+        "Resident decoders for %s: %s (%d graphs; beam=%s max-active=%d, "
+        "%s beam=%s max-active=%s; %.1f s)",
         ", ".join(graph_dirs),
-        len(entries),
+        " | ".join("+".join(group) for _, group in processes),
+        sum(len(process.entries) for process, _ in processes),
         decoder.beam,
         decoder.max_active,
         "/".join(sorted(UNCAPPED_GRAPHS)),
+        decoder.confusable_beam,
+        decoder.confusable_max_active or "uncapped",
         time.monotonic() - started,
     )
-    return SharedDecoder(process)
+    return SharedDecoder(processes)
 
 
 class ResidentDecoder:
@@ -383,13 +449,15 @@ async def maybe_start_decoder(
         return None
 
     _LOGGER.info(
-        "Resident decoders ready for %s (%s; beam=%s max-active=%d except %s; "
-        "%.1f s)",
+        "Resident decoders ready for %s (%s; beam=%s max-active=%d, %s beam=%s "
+        "max-active=%s; %.1f s)",
         graph_dir.name,
         " | ".join("+".join(tags) for tags in decoder.groups),
         decoder.beam,
         decoder.max_active,
         "/".join(sorted(UNCAPPED_GRAPHS)),
+        decoder.confusable_beam,
+        decoder.confusable_max_active or "uncapped",
         time.monotonic() - started,
     )
     return ResidentDecoder(processes)

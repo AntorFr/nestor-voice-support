@@ -1,11 +1,11 @@
 """Per-satellite timings for wake word verification."""
 
-import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 import logging
 import time
+from typing import Protocol
 
 _LOGGER = logging.getLogger(__name__)
 satellite_id: ContextVar[str] = ContextVar("satellite_id", default="unknown satellite")
@@ -31,8 +31,14 @@ def measure(stage: str) -> Iterator[None]:
         )
 
 
+class Lock(Protocol):
+    async def acquire(self) -> bool: ...
+
+    def release(self) -> None: ...
+
+
 @asynccontextmanager
-async def timed_lock(lock: asyncio.Lock, model: str) -> AsyncIterator[None]:
+async def timed_lock(lock: Lock, model: str) -> AsyncIterator[None]:
     with measure(f"waiting for {model}"):
         await lock.acquire()
     try:
