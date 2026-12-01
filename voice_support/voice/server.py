@@ -325,7 +325,22 @@ class _Run:
                 satellite_id=start.satellite_id,
                 wake_word_audio_ms=start.wake_word_audio_ms,
             )
-            verdict = await self._judge(request)
+            verdict = await self._judge_unless_decided(utterance, key, request)
+            if verdict is None:
+                # Another satellite answers, or refused it for all, while
+                # this one was still being verified.
+                self.arbiter.concede(utterance, key)
+                await self.send(WakeWordRejected(phrase, utterance.reason()))
+                if self._verifying_since is None:
+                    _LOGGER.info(
+                        "%s: %s: rejected (%s) while being verified (%.0f ms); %s",
+                        satellite,
+                        phrase,
+                        utterance.reason(),
+                        (time.monotonic() - began) * 1000,
+                        utterance.describe(),
+                    )
+                return False
             answers = await self.arbiter.verdict(utterance, key, verdict.accepted)
         finally:
             self.arbiter.leave(utterance, key)
@@ -377,6 +392,35 @@ class _Run:
         with timing.measure("measuring the wake word"):
             await self.audio.wait_for(split)
             return arbitration.clarity(self.audio.data(0, split))
+
+    async def _judge_unless_decided(
+        self, utterance: arbitration.Utterance, key: str, request: VerifyRequest
+    ) -> Verdict | None:
+        """The verifier's verdict, or None when the utterance is decided for
+        another satellite first.
+
+        A satellite that heard the wake word worse than one that arrived
+        after it is decoded after that one (priority.py), and its own verdict
+        could then come after its deadline for one, though by then it can
+        only be told another satellite answers. On a Home Assistant Green
+        that happened to the farther of two satellites three times in nine:
+        the nearer one answered in 1.4 s, and the farther one, still waiting
+        to be placed by Parakeet, gave up at 2 s with its ring red.
+        """
+        judging = asyncio.ensure_future(self._judge(request))
+        elsewhere = asyncio.ensure_future(self.arbiter.decided_elsewhere(utterance, key))
+        try:
+            await asyncio.wait({judging, elsewhere}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # Work of its own that has not reached the decoder or Parakeet
+            # yet is dropped (wake_kaldi.py); work that has, finishes.
+            for task in (judging, elsewhere):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(judging, elsewhere, return_exceptions=True)
+        if judging.cancelled():
+            return None
+        return judging.result()
 
     async def _judge(self, request: VerifyRequest) -> Verdict:
         """Run the verifier over as much of the run as it asks to see.

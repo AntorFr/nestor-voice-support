@@ -120,6 +120,48 @@ async def test_a_clearer_run_arriving_during_verification_decides():
         assert await office is not clearer_accepts
 
 
+async def test_one_still_being_verified_hears_as_soon_as_a_clearer_one_answers():
+    """Office arrived first and is still being verified when kitchen, which
+    heard it better, is accepted: office need not wait for its own verdict
+    to be told."""
+    clock = Clock()
+    arbiter = Arbiter(clock=clock)
+    utterance = arbiter.heard("office", "okay nabu", 16.0)
+    assert await arbiter.turn(utterance, "office")
+    clock.now += 0.05
+    arbiter.heard("kitchen", "okay nabu", 20.0)
+    assert await arbiter.turn(utterance, "kitchen")
+
+    office_decided = asyncio.ensure_future(arbiter.decided_elsewhere(utterance, "office"))
+    kitchen_decided = asyncio.ensure_future(arbiter.decided_elsewhere(utterance, "kitchen"))
+    await settle()
+    assert not office_decided.done()
+
+    assert await arbiter.verdict(utterance, "kitchen", True)
+    await asyncio.wait_for(office_decided, 1)
+    await settle()
+    assert not kitchen_decided.done()  # it answers: nothing was decided elsewhere
+    kitchen_decided.cancel()
+
+    arbiter.concede(utterance, "office")
+    assert utterance.heard["office"].state is State.LOST
+    assert utterance.reason() == ANSWERED_ELSEWHERE
+
+
+async def test_one_still_being_verified_hears_as_soon_as_a_refusal_stands():
+    clock = Clock()
+    arbiter = Arbiter(clock=clock)
+    utterance = arbiter.heard("hall", "okay nabu", 8.0)
+    assert await arbiter.turn(utterance, "hall")
+    arbiter.heard("office", "okay nabu", 20.0)
+    assert await arbiter.turn(utterance, "office")
+    hall_decided = asyncio.ensure_future(arbiter.decided_elsewhere(utterance, "hall"))
+
+    assert not await arbiter.verdict(utterance, "office", False)
+    await asyncio.wait_for(hall_decided, 1)
+    assert utterance.reason() == REFUSED_ELSEWHERE
+
+
 async def test_the_refusal_of_one_that_heard_it_clearly_better_stands():
     """The one beside the talker said no: one in the next room, hearing it
     12 dB worse, doesn't answer instead -- it would hear the command worse

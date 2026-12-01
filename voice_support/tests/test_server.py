@@ -464,6 +464,51 @@ def test_the_nearer_of_two_waiting_for_the_decoder_goes_first():
     assert outcome(events["hall"]) == "answered_elsewhere"
 
 
+class SlowFarVerifier(SatelliteVerifier):
+    """Takes as long as told for each satellite, and records whose
+    verification was given up."""
+
+    def __init__(self, answers, seconds):
+        super().__init__(answers)
+        self.seconds = seconds
+        self.given_up = []
+
+    async def verify(self, request, pcm_data, final):
+        self.seen.append(request.satellite_id)
+        try:
+            await asyncio.sleep(self.seconds[request.satellite_id])
+        except asyncio.CancelledError:
+            self.given_up.append(request.satellite_id)
+            raise
+        return self.by_satellite[request.satellite_id]
+
+
+def test_one_still_being_verified_is_told_as_soon_as_a_nearer_one_answers(caplog):
+    """The hall arrived first and is still being verified -- behind the
+    kitchen at the decoder and at Parakeet -- when the kitchen answers. It is
+    told then, not when its own verification ends, which on a Green came
+    after the satellite's 2 s deadline."""
+    caplog.set_level("INFO", logger="voice")
+    verifier = SlowFarVerifier(
+        {"hall": Verdict(accepted=True), "kitchen": Verdict(accepted=True)},
+        {"hall": 5.0, "kitchen": 0.1},
+    )
+    events = run(
+        _runs(
+            verifier,
+            [
+                ("hall", "okay nabu", wake(0.1)),
+                ("kitchen", "okay nabu", wake(1.0)),
+            ],
+        )
+    )
+
+    assert outcome(events["kitchen"]) == "wake-word-end"
+    assert outcome(events["hall"]) == "answered_elsewhere"
+    assert verifier.given_up == ["hall"]
+    assert "hall: okay nabu: rejected (answered_elsewhere) while being verified" in caplog.text
+
+
 def test_one_that_heard_it_worse_than_a_run_already_verifying_is_not_decoded():
     verifier = SatelliteVerifier(
         {
