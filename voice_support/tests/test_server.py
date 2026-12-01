@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -628,6 +629,50 @@ def test_speech_and_silence_are_reported(monkeypatch):
     # they count the wake word too
     assert events[1]["timestamp"] == WAKE_MS + 200
     assert events[2]["timestamp"] == WAKE_MS + 1300
+
+
+class SlowDetector(ScriptedDetector):
+    """Takes as long over each chunk as Silero and microVAD did on a busy
+    Green, and more."""
+
+    def __call__(self, chunk):
+        time.sleep(0.005)
+        return super().__call__(chunk)
+
+
+def test_endpointing_leaves_the_app_free_to_answer_others(monkeypatch):
+    """The command audio that arrived while the wake word was verified is
+    judged in one go. On the event loop that held up every other run: on a
+    Green, the satellite that heard the wake word worse was told another
+    answered only after its own 2 s were up."""
+    monkeypatch.setattr(
+        vad, "make_detector", lambda gain=1.0: SlowDetector([1.0] * 30 + [0.0])
+    )
+
+    async def endpoint_while_ticking():
+        loop = asyncio.get_running_loop()
+        gaps, ticking = [], True
+
+        async def ticker():
+            last = loop.time()
+            while ticking:
+                await asyncio.sleep(0.005)
+                gaps.append(loop.time() - last)
+                last = loop.time()
+
+        tick = asyncio.ensure_future(ticker())
+        start = RunStart(
+            wake_word_phrase="okay nabu", wake_word_audio_ms=WAKE_MS, silence_seconds=0.7
+        )
+        # All there at once: 130 chunks, 0.65 s of judging, before it ends
+        events = await _run(FakeVerifier([Verdict(accepted=True)]), start=start, command_ms=2000)
+        ticking = False
+        await tick
+        return events, max(gaps)
+
+    events, longest = run(endpoint_while_ticking())
+    assert events[-1]["type"] == "stt-vad-end"
+    assert longest < 0.15
 
 
 def test_nothing_said_still_ends_the_command(monkeypatch):

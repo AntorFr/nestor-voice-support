@@ -476,18 +476,31 @@ class _Run:
         # The wake word, not the whole pre-roll: what is further back than
         # this sets neither the level nor what Silero carries over.
         wake = self.audio.data(max(0, split - ms_to_bytes(WAKE_SECONDS * 1000)), split)
+        command = self.audio.data(split, split + head)
+        silence_seconds = start.silence_seconds
 
-        # The wake word and the command are not always at the same level --
-        # one said into the microphone and the other from across the room --
-        # and a command too quiet to be called speech is one that never ends.
-        wake_gain = vad_gain(wake)
-        command_gain = vad_gain(self.audio.data(split, split + head))
+        def endpointer_for() -> tuple[Endpointer, float, float]:
+            # The wake word and the command are not always at the same level
+            # -- one said into the microphone and the other from across the
+            # room -- and a command too quiet to be called speech is one that
+            # never ends.
+            wake_gain = vad_gain(wake)
+            command_gain = vad_gain(command)
+            endpointer = Endpointer(
+                for_silence_seconds(silence_seconds),
+                gain=max(wake_gain, command_gain),
+                warm=wake,
+            )
+            return endpointer, wake_gain, command_gain
 
-        endpointer = Endpointer(
-            for_silence_seconds(start.silence_seconds),
-            gain=max(wake_gain, command_gain),
-            warm=wake,
-        )
+        # Off the event loop, as is everything the endpointer does below:
+        # this run's detectors are made and warmed on the wake word, and the
+        # audio that piled up while it was verified is judged in one go.
+        # That is about 0.2 s of a Green's CPU when idle and was 0.7 s beside
+        # another satellite's Parakeet encode, in which the app, on the loop,
+        # told no other satellite anything: the one that heard the wake word
+        # worse was told another answered only after its 2 s were up.
+        endpointer, wake_gain, command_gain = await asyncio.to_thread(endpointer_for)
         _LOGGER.debug(
             "%s: endpointing from %d ms (gain %.1f, from wake %.1f and command"
             " %.1f; %.2fs of silence ends it)",
@@ -506,7 +519,7 @@ class _Run:
             if not chunk:
                 break
             offset += len(chunk)
-            ended = endpointer.process(chunk)
+            ended = await asyncio.to_thread(endpointer.process, chunk)
 
             if (not spoke) and (endpointer.speech_started_at is not None):
                 spoke = True
