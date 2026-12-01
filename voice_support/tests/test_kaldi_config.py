@@ -23,6 +23,21 @@ def test_the_confusable_graph_has_a_cap_of_its_own():
     assert "--max-active=700" not in decoder.args("kwc")
 
 
+def test_the_confusable_graph_keeps_its_own_beam():
+    """The others' narrower beam let 10 more near misses through on it."""
+    decoder = DecoderConfig()
+    assert decoder.beam == 8.0
+    assert decoder.confusable_beam == 10.0
+    assert "--beam=8.0" in decoder.args("kw")
+    assert "--beam=10.0" in decoder.args("kwc")
+    assert "--beam=8.0" not in decoder.args("kwc")
+
+
+def test_a_confusable_beam_narrower_than_the_others_is_refused():
+    with pytest.raises(ConfigError):
+        DecoderConfig.from_dict({"beam": 10.0, "confusable_beam": 8.0})
+
+
 def test_no_cap_at_all_is_still_possible():
     decoder = DecoderConfig.from_dict({"confusable_max_active": 0})
     assert not [arg for arg in decoder.args("kwc") if arg.startswith("--max-active")]
@@ -36,7 +51,10 @@ def test_a_cap_below_the_others_is_refused(cap):
 
 
 def test_the_shipped_config_sets_it():
-    assert load_config(WAKE_YAML).decoder.confusable_max_active == 1500
+    decoder = load_config(WAKE_YAML).decoder
+    assert decoder.confusable_max_active == 1500
+    assert (decoder.beam, decoder.confusable_beam) == (8.0, 10.0)
+    assert decoder.groups == (("kw", "bg", "prefix", "kwc"),)
 
 
 def test_the_resident_decoder_is_told(monkeypatch, tmp_path):
@@ -61,5 +79,7 @@ def test_the_resident_decoder_is_told(monkeypatch, tmp_path):
 
     args = started["args"]
     assert "--max-active=700" in args
+    assert "--beam=8.0" in args
     assert "--uncapped-max-active=1500" in args
+    assert "--uncapped-beam=10.0" in args
     assert "--uncapped-graphs=okay_nabu_kwc" in args

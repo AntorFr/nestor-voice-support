@@ -6,9 +6,10 @@ process spawn plus a model load per graph.
 
 Graphs sharing a process share that process's acoustic pass -- the nnet3
 forward pass is identical for all of them, since they score the same audio
-against different grammars. Graphs in different processes run concurrently.
-`decoder.groups` sets the split; see DEFAULT_GROUPS in config.py for what the
-trade costs, measured.
+against different grammars -- and each graph's search runs in a thread of its
+own (decoderd/verify_decoderd.cc). `decoder.groups` can split the graphs
+across processes, which repeats the acoustic pass; see DEFAULT_GROUPS in
+config.py for what that costs, measured.
 
 Build the daemon once per machine:
 
@@ -25,6 +26,7 @@ import logging
 import time
 from pathlib import Path
 
+from ..priority import PriorityLock
 from ..timing import timed_lock
 from .config import UNCAPPED_GRAPHS, DecoderConfig
 from .kaldi import FRAME_SHIFT, BestCost, CtmWord, SpeechTools, read_words_txt
@@ -65,8 +67,10 @@ class _DecoderProcess:
         self.tags = tuple(name for name, _, _ in entries)
         self.proc: asyncio.subprocess.Process | None = None
         self._id_to_word: dict[str, dict[str, str]] = {}
-        self._lock = asyncio.Lock()
+        # The clearest satellite's decode first (priority.py).
+        self._lock = PriorityLock()
         self._restart = False
+        self._stderr: asyncio.Task[None] | None = None
 
     @property
     def running(self) -> bool:
@@ -76,12 +80,13 @@ class _DecoderProcess:
         args: list[str] = [
             f"--config={self.model.online_conf}",
             "--acoustic-scale=1.0",
-            # One search config for every graph, except that max_active must
-            # not reach the confusable graph; the daemon applies the same rule
-            # the Python side does.
+            # One search config for every graph, except that max_active and
+            # beam must not reach the confusable graph; the daemon applies the
+            # same rule the Python side does.
             *self.decoder.args(GRAPH_TAGS[0]),
             "--frame-subsampling-factor=3",
             f"--uncapped-max-active={self.decoder.confusable_max_active}",
+            f"--uncapped-beam={self.decoder.confusable_beam}",
             # By the names the daemon knows them by: it matches these against
             # the tags it was given, and a confusable graph it fails to
             # recognize here is capped, which silently accepts false wakes.
@@ -137,6 +142,7 @@ class _DecoderProcess:
             )
 
         self.proc = proc
+        self._stderr = asyncio.ensure_future(_log_stderr(proc))
 
     async def decode(
         self, wav_path: Path, tags: tuple[str, ...] | None = None
@@ -208,6 +214,12 @@ class _DecoderProcess:
             self.proc.kill()
         self.proc = None
         self._restart = True
+        self._stop_reading()
+
+    def _stop_reading(self) -> None:
+        if self._stderr is not None:
+            self._stderr.cancel()
+            self._stderr = None
 
     async def stop(self) -> None:
         self._restart = False
@@ -221,6 +233,27 @@ class _DecoderProcess:
             except (asyncio.TimeoutError, ProcessLookupError, OSError):
                 self.proc.kill()
         self.proc = None
+        self._stop_reading()
+
+
+async def _log_stderr(proc: asyncio.subprocess.Process) -> None:
+    """What Kaldi says on stderr, at debug.
+
+    Read for as long as the process runs, because nobody reading it is worse
+    than noise: once the pipe's 64 KB are full, the daemon blocks on its next
+    warning in the middle of a decode, and every decode after that times out.
+    One warning per decode fills it in about 125 decodes.
+    """
+    if proc.stderr is None:
+        return
+    while True:
+        try:
+            line = await proc.stderr.readline()
+        except ValueError:  # a line longer than the stream's buffer
+            line = await proc.stderr.read(65536)
+        if not line:
+            return
+        _LOGGER.debug("Kaldi: %s", line.decode(errors="replace").rstrip())
 
 
 class SharedView:
@@ -260,12 +293,10 @@ class SharedDecoder:
 
     The acoustic model is what costs memory, and it is identical for every
     wake word, so each process holds one copy for all of them rather than one
-    per wake word. Splitting the four graphs over two processes costs a second
-    copy (about 90 MB) and buys the searches running side by side: on a Home
-    Assistant Green the decode's median went from 1080 to 766 ms, the slowest
-    tenth from 1660 to 1125 ms, with the same verdicts. A verification still
-    decodes only its own wake word's graphs, which the daemon selects per
-    request.
+    per wake word: about 90 MB on a Home Assistant Green for the default
+    single process, which searches the four graphs side by side. A
+    verification decodes only its own wake word's graphs, which the daemon
+    selects per request.
     """
 
     def __init__(self, processes: list[tuple["_DecoderProcess", tuple[str, ...]]]) -> None:
@@ -336,13 +367,14 @@ async def maybe_start_shared_decoder(
 
     _LOGGER.info(
         "Resident decoders for %s: %s (%d graphs; beam=%s max-active=%d, "
-        "%s %s; %.1f s)",
+        "%s beam=%s max-active=%s; %.1f s)",
         ", ".join(graph_dirs),
         " | ".join("+".join(group) for _, group in processes),
         sum(len(process.entries) for process, _ in processes),
         decoder.beam,
         decoder.max_active,
         "/".join(sorted(UNCAPPED_GRAPHS)),
+        decoder.confusable_beam,
         decoder.confusable_max_active or "uncapped",
         time.monotonic() - started,
     )
@@ -417,13 +449,14 @@ async def maybe_start_decoder(
         return None
 
     _LOGGER.info(
-        "Resident decoders ready for %s (%s; beam=%s max-active=%d, %s %s; "
-        "%.1f s)",
+        "Resident decoders ready for %s (%s; beam=%s max-active=%d, %s beam=%s "
+        "max-active=%s; %.1f s)",
         graph_dir.name,
         " | ".join("+".join(tags) for tags in decoder.groups),
         decoder.beam,
         decoder.max_active,
         "/".join(sorted(UNCAPPED_GRAPHS)),
+        decoder.confusable_beam,
         decoder.confusable_max_active or "uncapped",
         time.monotonic() - started,
     )

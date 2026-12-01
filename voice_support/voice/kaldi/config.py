@@ -24,26 +24,32 @@ _TOKEN_RE = re.compile(r"/([^/]+)/|(\S+)")
 
 # Search width. These grammars are tiny and heavily constrained, so Kaldi's
 # usual wide beam is mostly wasted work. See README "Performance".
-DEFAULT_BEAM = 10.0
+#
+# A beam of 8 rather than 10 for kw, bg and prefix took 9% off the decode on
+# a Home Assistant Green (median 283 -> 257 ms) and changed 5 of 7,042
+# verdicts, which two runs of the same setup also do. Narrower still costs
+# wake words: max_active 300 refused 0.2% more of them, 200 0.8% more.
+DEFAULT_BEAM = 8.0
 DEFAULT_MAX_ACTIVE = 700
 DEFAULT_LATTICE_BEAM = 1.0
 DEFAULT_CONFUSABLE_MAX_ACTIVE = 1500
+DEFAULT_CONFUSABLE_BEAM = 10.0
 
 # How the four graphs are shared out between resident decoder processes.
 #
 # Every graph in one process shares that process's acoustic pass, which is
-# identical for all of them; graphs in different processes run concurrently.
-# So this trades duplicated neural-net work against parallelism, and the best
-# split is not either extreme. Measured on a Pi 4 (4 cores, 1.4 s window):
+# identical for all of them, and each graph's search runs in a thread of its
+# own; graphs in different processes repeat the acoustic pass. So one process
+# gets the searches running side by side without paying for the neural net
+# twice. On a Home Assistant Green (4x Cortex-A55), one okay nabu window
+# (median / slowest tenth at a beam of 10, and memory resident):
 #
-#   1 process  x 4 graphs   473 ms    88 MB   nnet once, searches serialised
-#   4 processes x 1 graph    382 ms   350 MB   nnet x4, searches parallel
-#   2 processes x 2 graphs   359 ms   176 MB   <- this default
+#   1 process  x 4 graphs   283 /  410 ms    90 MB   <- this default
+#   2 processes x 2 graphs   323 /  466 ms   177 MB
 #
-# Pairing matters a little: kw+bg | prefix+kwc and kw+kwc | bg+prefix both
-# land at ~360 ms, kw+prefix | bg+kwc at 380 ms (it puts the two cheapest
-# searches together and the two dearest together).
-DEFAULT_GROUPS: tuple[tuple[str, ...], ...] = (("kw", "bg"), ("prefix", "kwc"))
+# Before the searches had threads of their own, two processes were the
+# faster split (565 / 882 ms against 824 / 1333 ms for one).
+DEFAULT_GROUPS: tuple[tuple[str, ...], ...] = (("kw", "bg", "prefix", "kwc"),)
 
 # Graphs that must not have their active-state count capped at `max_active`.
 #
@@ -59,7 +65,10 @@ DEFAULT_GROUPS: tuple[tuple[str, ...], ...] = (("kw", "bg"), ("prefix", "kwc"))
 # rejected as confusable.
 #
 # Uncapped, though, kwc is the dearest of the four searches. It gets a cap of
-# its own, `confusable_max_active`, far above the others'. On 787 near misses
+# its own, `confusable_max_active`, far above the others', and a beam of its
+# own, `confusable_beam`, which the others' narrower one does not reach: at a
+# beam of 8 it let 10 more of the near misses below through ("okay nebula"
+# 25% -> 33%), and a cap of 1000 let 7 more through. On 787 near misses
 # the detector fired on (TTS "okay natalie", "okay nebula", "okay now", ...),
 # the app accepted 93 uncapped, 92 at 3000, 95 at 1500 and 110 at 700 ("okay
 # nebula" 23% -> 34%); of 6,250 real wake words, 92.4% uncapped and 92.5% at
@@ -109,11 +118,14 @@ class DecoderConfig:
     groups: tuple[tuple[str, ...], ...] = DEFAULT_GROUPS
     confusable_max_active: int = DEFAULT_CONFUSABLE_MAX_ACTIVE
     """`max_active` for UNCAPPED_GRAPHS; 0 for none."""
+    confusable_beam: float = DEFAULT_CONFUSABLE_BEAM
+    """`beam` for UNCAPPED_GRAPHS."""
 
     @staticmethod
     def from_dict(data: dict[str, Any]) -> "DecoderConfig":
         unknown = set(data) - {
             "beam", "max_active", "lattice_beam", "groups", "confusable_max_active",
+            "confusable_beam",
         }
         if unknown:
             raise ConfigError(f"Unknown decoder keys: {sorted(unknown)}")
@@ -125,6 +137,7 @@ class DecoderConfig:
             confusable_max_active=int(
                 data.get("confusable_max_active", DEFAULT_CONFUSABLE_MAX_ACTIVE)
             ),
+            confusable_beam=float(data.get("confusable_beam", DEFAULT_CONFUSABLE_BEAM)),
         )
         if decoder.beam <= 0 or decoder.lattice_beam <= 0 or decoder.max_active < 1:
             raise ConfigError(
@@ -138,18 +151,28 @@ class DecoderConfig:
                 "max_active: a tighter cap prunes the rival the confusable "
                 "graph looks for"
             )
+        if decoder.confusable_beam < decoder.beam:
+            raise ConfigError(
+                "decoder: confusable_beam must be at least beam: a narrower "
+                "beam prunes the rival the confusable graph looks for"
+            )
         return decoder
 
     def args(self, tag: str) -> list[str]:
         """Decoder flags for one graph.
 
-        `max_active` is deliberately not applied to the confusable graph,
-        which has `confusable_max_active` instead; see UNCAPPED_GRAPHS.
+        `max_active` and `beam` are deliberately not applied to the confusable
+        graph, which has `confusable_max_active` and `confusable_beam`
+        instead; see UNCAPPED_GRAPHS.
         """
-        args = [f"--beam={self.beam}", f"--lattice-beam={self.lattice_beam}"]
         if tag not in UNCAPPED_GRAPHS:
-            args.append(f"--max-active={self.max_active}")
-        elif self.confusable_max_active > 0:
+            return [
+                f"--beam={self.beam}",
+                f"--lattice-beam={self.lattice_beam}",
+                f"--max-active={self.max_active}",
+            ]
+        args = [f"--beam={self.confusable_beam}", f"--lattice-beam={self.lattice_beam}"]
+        if self.confusable_max_active > 0:
             args.append(f"--max-active={self.confusable_max_active}")
         return args
 

@@ -30,7 +30,7 @@ for d in "$KALDI/include/kaldi" "$KALDI/include/openfst" "$KALDI/include" \
   [ -d "$d" ] && INCLUDES+=("-I$d")
 done
 
-g++ -O2 -std=c++17 -DHAVE_OPENBLAS=1 \
+g++ -O2 -std=c++17 -pthread -DHAVE_OPENBLAS=1 \
   "${INCLUDES[@]}" \
   "$SRC" \
   -L"$KALDI/lib" -L"$OPENFST/lib" \
