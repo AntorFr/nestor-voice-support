@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
 - Wake words are verified in well under half the time on slower machines, so
   a satellite no longer runs into the Voice PE's own 2 s deadline for a
