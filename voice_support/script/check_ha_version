@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Fail unless the oldest Home Assistant this app allows speaks its API.
+
+Home Assistant refuses an app whose api_version is not exactly its own, so
+API_VERSION in voice/protocol.py and `homeassistant:` in config.yaml have to
+move together: bump one without the other and the Supervisor installs the
+app beside a Home Assistant that will not talk to it.
+
+This reads API_VERSION from the voice_support integration's client.py at the
+Home Assistant tag that config.yaml names, and compares. A dev version
+(2026.12.0.dev0) has no tag, so it is checked against Home Assistant's dev
+branch, which is what a dev build is.
+
+Standard library only, and nothing imported from the app, so it runs on a
+bare CI runner.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent.parent
+CLIENT_URL = (
+    "https://raw.githubusercontent.com/home-assistant/core/{ref}/"
+    "homeassistant/components/voice_support/client.py"
+)
+API_VERSION_RE = re.compile(r"^API_VERSION\s*=\s*(\d+)\s*$", re.MULTILINE)
+MIN_HA_RE = re.compile(r"""^homeassistant:\s*["']?([^"'\s#]+)""", re.MULTILINE)
+
+
+def main() -> int:
+    app_api = _find(API_VERSION_RE, (APP_DIR / "voice" / "protocol.py").read_text())
+    min_ha = _find(MIN_HA_RE, (APP_DIR / "config.yaml").read_text())
+    if app_api is None or min_ha is None:
+        print(
+            "Could not find API_VERSION in voice/protocol.py or "
+            "homeassistant: in config.yaml"
+        )
+        return 1
+
+    ref = "dev" if ".dev" in min_ha else min_ha
+    url = CLIENT_URL.format(ref=ref)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as response:
+            client = response.read().decode()
+    except urllib.error.HTTPError as err:
+        if err.code != 404:
+            raise
+        print(
+            f"Home Assistant {min_ha} (core ref '{ref}') has no voice_support "
+            "integration, or the version is not a core tag. Set "
+            "homeassistant: in config.yaml to the first release, beta or dev "
+            f"version whose integration speaks api_version {app_api}."
+        )
+        return 1
+
+    ha_api = _find(API_VERSION_RE, client)
+    if ha_api is None:
+        print(f"No API_VERSION in {url}")
+        return 1
+
+    if ha_api != app_api:
+        print(
+            f"The app speaks api_version {app_api}, but Home Assistant "
+            f"{min_ha}, the oldest config.yaml allows, speaks {ha_api} "
+            f"({url}). Bump API_VERSION and homeassistant: together."
+        )
+        return 1
+
+    print(f"api_version {app_api} matches Home Assistant {min_ha} (core ref '{ref}')")
+    return 0
+
+
+def _find(pattern: re.Pattern[str], text: str) -> str | None:
+    match = pattern.search(text)
+    return match.group(1) if match else None
+
+
+if __name__ == "__main__":
+    sys.exit(main())

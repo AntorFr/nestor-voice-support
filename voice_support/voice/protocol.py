@@ -18,7 +18,8 @@ from typing import Any
 API_VERSION = 1
 """Bumped on a breaking change. Home Assistant refuses a version it does not
 know, so an app from the future fails loudly rather than by rejecting every
-wake word it is asked about."""
+wake word it is asked about. Bump ``homeassistant:`` in config.yaml with it:
+script/check_ha_version fails CI unless that Home Assistant speaks it."""
 
 SAMPLE_RATE = 16000
 SAMPLE_WIDTH = 2
