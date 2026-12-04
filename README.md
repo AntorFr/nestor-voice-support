@@ -72,10 +72,12 @@ not: clips, models and deployment settings live outside it.
 
 ## Releases
 
-- Every push to `main` publishes `:main` (amd64).
+- A push to `main` runs the tests and builds no image.
 - A tag `vX.Y.Z` publishes `:X.Y.Z`, `:X.Y`, `:X` and `:latest`, for amd64
   and arm64, with a GitHub release. A pre-release tag (`vX.Y.Z-beta.1`)
   publishes amd64 alone.
+- A manual run of the workflow builds the branch it is run on, as
+  `:<branch>` and `:sha-<commit>` (amd64).
 
 ## Keeping up with upstream
 

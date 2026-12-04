@@ -3,14 +3,15 @@ name: docker-publish
 # This fork publishes the standalone image only, to ghcr.io/<owner>/<repo>.
 # Upstream's app workflows (the Supervisor app, its release drafter) are
 # not carried over.
+#
+# An image is built when a version is tagged, not on every commit: a push to
+# main runs the tests and nothing else. A manual run builds one on demand.
 
 on:
   push:
-    branches: [main]        # -> :main (development image)
+    branches: [main]        # tests only
     tags: ['v*']            # -> :X.Y.Z :X.Y :X, and :latest on a stable one
-  pull_request:
-    branches: [main]        # build only, nothing pushed
-  workflow_dispatch:
+  workflow_dispatch:        # -> :<branch> and :sha-<commit>, on demand
 
 permissions:
   contents: write           # the GitHub release on a tag
@@ -43,6 +44,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     needs: test
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
 
@@ -50,7 +52,6 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - name: Login GHCR
-        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -78,7 +79,7 @@ jobs:
           # Both architectures on a stable release only (vX.Y.Z, no suffix);
           # main and pre-releases are amd64 alone, to keep them quick.
           platforms: ${{ env.STABLE == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

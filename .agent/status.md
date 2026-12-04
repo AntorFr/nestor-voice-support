@@ -1,7 +1,7 @@
 # Status — nestor-voice-support
 > MàJ : 2026-12-04
 
-**État :** fork de l'appli Voice Support (OHF-Voice/app-voice-support), créé le 2026-12-04 pour remplacer l'ancien détecteur Nestor côté serveur. Premier lot fusionné dans `main` : les mots d'activation personnalisés sont annoncés à HA et acceptés d'office, leur fenêtre audio est enregistrée, et l'API de récupération des enregistrements est en place. Chaque push sur `main` publie l'image `:main`. Pas de tag avant la version définitive, celle qui aura le juge Nestor (décision de l'utilisateur).
+**État :** fork de l'appli Voice Support (OHF-Voice/app-voice-support), créé le 2026-12-04 pour remplacer l'ancien détecteur Nestor côté serveur. Premier lot fusionné dans `main` : les mots d'activation personnalisés sont annoncés à HA et acceptés d'office, leur fenêtre audio est enregistrée, et l'API de récupération des enregistrements est en place. Une image ne se construit que sur un tag (ou à la demande), jamais à chaque push sur `main`. Pas de tag avant la version définitive, celle qui aura le juge Nestor (décision de l'utilisateur).
 
 **Prochaines étapes :**
 - [ ] Choisir et coder le juge Nestor : un modèle de la même famille que l'actuel, ou un vrai second avis. Puis taguer `v0.1.0`
