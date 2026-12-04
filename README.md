@@ -1,36 +1,91 @@
-# Home Assistant App: Voice Support
+# Nestor Voice Support
 
-Source repository of the [Voice Support][docs] app for Home Assistant.
-Users install the app from the [official app repository][index].
+A fork of [Voice Support][upstream], the app that gives Home Assistant a
+second opinion on what voice satellites hear, extended for **custom wake
+words**: the ones its verifier cannot pronounce (another language, another
+phrase), such as a home-trained [microWakeWord][mww] model.
 
-A second opinion on what your voice satellites hear. Home Assistant streams
-the app a whole interaction's audio, and it answers three questions: was that
-really the wake word, where does the command begin, and where does it end.
+Home Assistant asks a satellite for the audio from just before it woke up
+only when the app announces *every* wake word active on that satellite. The
+upstream app announces Okay Nabu, Hey Jarvis and Hey Mycroft, in English, so
+a satellite running a custom model is left alone. This fork announces the
+custom ones too, and keeps their audio to train the next model on.
 
-- [voice_support/README.md](voice_support/README.md) — how it works, and the measurements behind it
+- [voice_support/README.md](voice_support/README.md) — how the app works, and the measurements behind it
 - [voice_support/PROTOCOL.md](voice_support/PROTOCOL.md) — what Home Assistant and the app say to each other
 - [voice_support/DOCS.md](voice_support/DOCS.md) — what a user sees
 
-## Releases
+## What the fork adds
 
-- Every push to `main` builds and publishes the image tagged `dev` and with the short commit SHA.
-  These builds can be installed from the [development app repository][dev].
-- Publishing a GitHub release builds the image tagged with the release version and `stable`.
-  The release notes become the app changelog in the [official app repository][index].
+- **Custom wake words**, named by the phrase the satellite reports (the
+  `wake_word` of its model manifest). They are announced in `/info` and
+  accepted as the satellite reported them: there is no judge for them yet.
+  Their runs still go through arbitration (of several satellites that heard
+  it, the clearest answers) and endpointing.
+- **Capture** of their wake word audio: the window the satellite fired on,
+  16 kHz 16-bit mono WAV, with a JSON sidecar saying what became of the
+  detection (`accepted`, `rejected` and why). Stock wake words are never
+  kept.
+- A **drain API**, on a port of its own, to pull the clips and delete them
+  once received (`voice_support/voice/drain.py` documents the routes).
+- A **non-root** standalone image, published to
+  `ghcr.io/antorfr/nestor-voice-support`.
 
-## Two images
+Everything else is upstream's, unchanged: the stock wake words are verified
+exactly as upstream verifies them.
 
-The app image is what Home Assistant installs, built and published by the
-shared app workflows. A **standalone** image is published alongside it on
-every tagged release, for running the app by hand or beside a Home Assistant
-that is not an appliance:
+## Configuration
+
+| Option | Environment | Default | |
+|---|---|---|---|
+| `--custom-wake-word PHRASE` | `CUSTOM_WAKE_WORDS` | none | Repeatable; the variable holds several, separated by `;` |
+| `--captures-dir DIR` | `CAPTURES_DIR` | unset: nothing kept | Where clips are written, and what the drain API serves |
+| `--capture-tail-ms MS` | `CAPTURE_TAIL_MS` | `0` | Audio kept past the detection |
+| `--drain-port PORT` | `DRAIN_PORT` | `8788` | Served only when clips are kept |
+| — | `DRAIN_TOKEN` | none | Bearer token the drain API requires; environment only, so it never shows in a process list |
+
+The phrase must be spelled as the satellite reports it; case, spaces, dashes
+and punctuation do not matter (`Ok Nestor / Dis Nestor` is announced as
+`ok_nestor__dis_nestor`).
 
 ```sh
-docker run -d -p 10900:10900 ghcr.io/ohf-voice/app-voice-support-standalone:latest
+docker run -d -p 10900:10900 -p 8788:8788 -v voice-data:/data \
+  -e CUSTOM_WAKE_WORDS="Ok Nestor / Dis Nestor" \
+  -e CAPTURES_DIR=/data/captures -e DRAIN_TOKEN=change-me \
+  ghcr.io/antorfr/nestor-voice-support:latest --no-mdns
 ```
 
-It needs no arguments and no Supervisor: it serves `/info`, `/run` and
-`/health` on 10900, the same as the app does.
+`/data` also keeps the downloaded speech model across restarts. In Home
+Assistant, turn on **Settings → System → Labs → Next-generation voice**, then
+add **Voice support** under **Settings → Devices & services** with the app's
+host and port.
+
+## Privacy
+
+The clips are recordings of the people in the house. They stay in
+`CAPTURES_DIR` until the drain API hands them over; give it a token. The
+port Home Assistant uses carries microphone audio unencrypted: keep it on a
+trusted network, as upstream says.
+
+This repository holds no recordings, no models and no addresses, and must
+not: clips, models and deployment settings live outside it.
+
+## Releases
+
+- Every push to `main` publishes `:main` (amd64).
+- A tag `vX.Y.Z` publishes `:X.Y.Z`, `:X.Y`, `:X` and `:latest`, for amd64
+  and arm64, with a GitHub release. A pre-release tag (`vX.Y.Z-beta.1`)
+  publishes amd64 alone.
+
+## Keeping up with upstream
+
+The fork's changes are new files (`custom.py`, `capture.py`, `drain.py` and
+their tests) and small hooks in `server.py`, `__main__.py` and the
+`Dockerfile`, so that rebasing stays cheap:
+
+```sh
+git fetch upstream && git rebase upstream/main
+```
 
 ## Local build
 
@@ -76,6 +131,5 @@ cd voice_support && python3 -m pytest
 ```
 
 [assets]: https://huggingface.co/datasets/rhasspy/rhasspy-speech
-[docs]: https://www.home-assistant.io/integrations/voice_support
-[index]: https://github.com/home-assistant/apps
-[dev]: https://github.com/home-assistant/apps-dev
+[upstream]: https://github.com/OHF-Voice/app-voice-support
+[mww]: https://github.com/OHF-Voice/micro-wake-word

@@ -26,6 +26,7 @@ from aiohttp import WSMsgType, web
 
 from . import arbitration, priority, timing
 from .arbitration import Arbiter
+from .capture import Capture, CaptureStore
 from .protocol import (
     API_VERSION,
     MAX_RUN_SECONDS,
@@ -59,19 +60,26 @@ VERIFIER: web.AppKey[Verifier] = web.AppKey("verifier", Verifier)
 NAME: web.AppKey[str] = web.AppKey("name", str)
 VERSION: web.AppKey[str] = web.AppKey("version", str)
 ARBITER: web.AppKey[Arbiter] = web.AppKey("arbiter", Arbiter)
+CAPTURE: web.AppKey[CaptureStore | None] = web.AppKey("capture", CaptureStore)
 
 
 def build_app(
-    verifier: Verifier, name: str, version: str, arbiter: Arbiter | None = None
+    verifier: Verifier,
+    name: str,
+    version: str,
+    arbiter: Arbiter | None = None,
+    capture: CaptureStore | None = None,
 ) -> web.Application:
     """The aiohttp application, with ``verifier`` answering on it. Every
     run shares one ``arbiter``: several satellites hearing one wake word are
-    runs that know nothing of each other."""
+    runs that know nothing of each other. With ``capture``, the wake word
+    audio of the wake words it keeps is written down once each run ends."""
     app = web.Application()
     app[VERIFIER] = verifier
     app[NAME] = name
     app[VERSION] = version
     app[ARBITER] = arbiter if arbiter is not None else Arbiter()
+    app[CAPTURE] = capture
     app.add_routes(
         [
             web.get("/info", _info),
@@ -181,7 +189,32 @@ async def _run(request: web.Request) -> web.WebSocketResponse:
         await asyncio.gather(reader, analysis, return_exceptions=True)
         await websocket.close()
 
+    if (capture := request.app[CAPTURE]) is not None:
+        await _keep(capture, run)
+
     return websocket
+
+
+async def _keep(capture: CaptureStore, run: _Run) -> None:
+    """Write the run's wake word audio down, if it is one to keep. After
+    the websocket is closed, so Home Assistant never waits on the disk, and
+    never fatal: a clip lost is a clip lost, not a run that failed."""
+    start = run.start
+    if (start is None) or not capture.wants(start.wake_word_phrase):
+        return
+    assert start.wake_word_phrase is not None
+    clip = Capture(
+        wake_word_phrase=start.wake_word_phrase,
+        satellite_id=start.satellite_id,
+        wake_word_audio_ms=start.wake_word_audio_ms,
+        outcome=run.outcome or "undecided",
+        reason=run.outcome_reason,
+        pcm=run.audio.data(),
+    )
+    try:
+        await asyncio.to_thread(capture.save, clip)
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("%s: could not keep the wake word audio", start.satellite_id)
 
 
 class _Run:
@@ -201,6 +234,10 @@ class _Run:
         self._started = asyncio.Event()
         self._abandoned = False
         self._verifying_since: float | None = None
+        self.outcome: str | None = None
+        """What Home Assistant was told of the wake word: ``accepted`` or
+        ``rejected``; None until it was told."""
+        self.outcome_reason: str | None = None
 
     def begin(self, start: RunStart) -> None:
         if self.start is not None:
@@ -260,6 +297,10 @@ class _Run:
             await self.websocket.send_json(event.to_json())
             if isinstance(event, (WakeWordEnd, WakeWordRejected)):
                 self._verifying_since = None
+            if isinstance(event, WakeWordEnd):
+                self.outcome = "accepted"
+            elif isinstance(event, WakeWordRejected):
+                self.outcome, self.outcome_reason = "rejected", event.reason
 
     async def analyse(self) -> None:
         await self._started.wait()

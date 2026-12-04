@@ -1,7 +1,12 @@
 """Run the app.
 
-There is nothing to configure: the port is fixed, the verifier is whichever
-one finds its models, and what Home Assistant needs to know it asks for.
+There is nothing to configure for the stock wake words: the port is fixed,
+the verifier is whichever one finds its models, and what Home Assistant
+needs to know it asks for.
+
+Custom wake words, and keeping their audio, are configured here. Every
+option that a container is likely to set has an environment variable; the
+drain token has nothing else, so that it never shows in a process list.
 """
 
 from __future__ import annotations
@@ -9,12 +14,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import time
 from pathlib import Path
 
 from aiohttp import web
 
-from . import NAME, __version__, vad
+from . import NAME, __version__, drain, vad
+from .capture import CaptureStore
+from .custom import CompositeVerifier, CustomVerifier, parse_wake_words
 from .downloads import default_models_dir, ensure_model
 from .mdns import Advertiser
 from .server import build_app
@@ -23,6 +31,11 @@ from .verify import SPLIT_PLACED, SPLITS, Verifier, load_verifier
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_PORT = 10900
+DEFAULT_DRAIN_PORT = 8788
+
+WAKE_WORD_SEPARATOR = ";"
+"""Between phrases in ``CUSTOM_WAKE_WORDS``: a phrase may hold a comma or a
+slash ("Ok Nestor / Dis Nestor"), not this."""
 
 _DIR = Path(__file__).parent.parent
 
@@ -80,6 +93,46 @@ def main() -> None:
             " Supervisor is found through it instead"
         ),
     )
+    parser.add_argument(
+        "--custom-wake-word",
+        action="append",
+        default=_split(os.environ.get("CUSTOM_WAKE_WORDS")),
+        metavar="PHRASE",
+        help=(
+            "A wake word to announce and accept without verifying it, named"
+            " by the phrase the satellite reports (its model's wake_word)."
+            " Repeatable; CUSTOM_WAKE_WORDS holds several, separated by"
+            f" '{WAKE_WORD_SEPARATOR}'"
+        ),
+    )
+    parser.add_argument(
+        "--captures-dir",
+        default=os.environ.get("CAPTURES_DIR"),
+        help=(
+            "Keep the wake word audio of the custom wake words here, and"
+            " serve it on the drain port (env CAPTURES_DIR). Unset: nothing"
+            " is kept"
+        ),
+    )
+    parser.add_argument(
+        "--capture-tail-ms",
+        type=int,
+        default=int(os.environ.get("CAPTURE_TAIL_MS", "0")),
+        help=(
+            "Audio kept past the detection, in ms (env CAPTURE_TAIL_MS,"
+            " default 0: the window ends where the satellite fired)"
+        ),
+    )
+    parser.add_argument(
+        "--drain-port",
+        type=int,
+        default=int(os.environ.get("DRAIN_PORT", str(DEFAULT_DRAIN_PORT))),
+        help=(
+            "Port of the API that hands the kept audio over and deletes it"
+            f" (env DRAIN_PORT, default {DEFAULT_DRAIN_PORT}). Its token, if"
+            " any, is read from DRAIN_TOKEN"
+        ),
+    )
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
 
@@ -91,12 +144,21 @@ def main() -> None:
     asyncio.run(_run(args))
 
 
+def _split(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [part.strip() for part in value.split(WAKE_WORD_SEPARATOR) if part.strip()]
+
+
 async def _run(args: argparse.Namespace) -> None:
     verifier = load_verifier(
         Path(args.wake_config) if args.wake_config else None,
         Path(args.train_dir) if args.train_dir else None,
         split=args.split,
     )
+    custom_words = [] if args.build_graphs else parse_wake_words(args.custom_wake_word)
+    if custom_words:
+        verifier = CompositeVerifier([verifier, CustomVerifier(custom_words)])
     try:
         await verifier.start()
     except Exception:  # pylint: disable=broad-except
@@ -121,7 +183,29 @@ async def _run(args: argparse.Namespace) -> None:
     vad.preload()
     _LOGGER.debug("Detectors ready in %.0f ms", (time.monotonic() - began) * 1000)
 
-    app = build_app(verifier, NAME, __version__)
+    capture = None
+    drain_runner = None
+    if args.captures_dir and custom_words:
+        capture = CaptureStore(
+            Path(args.captures_dir),
+            [w.id for w in custom_words],
+            tail_ms=args.capture_tail_ms,
+        )
+        drain_runner = await drain.start(
+            capture.root,
+            args.host,
+            args.drain_port,
+            os.environ.get("DRAIN_TOKEN") or None,
+        )
+        _LOGGER.info(
+            "Keeping the wake word audio of %s in %s",
+            ", ".join(w.id for w in custom_words),
+            capture.root,
+        )
+    elif args.captures_dir:
+        _LOGGER.warning("CAPTURES_DIR is set but no custom wake word is: nothing is kept")
+
+    app = build_app(verifier, NAME, __version__, capture=capture)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, args.host, args.port)
@@ -148,6 +232,8 @@ async def _run(args: argparse.Namespace) -> None:
         if advertiser is not None:
             await advertiser.stop()
         await runner.cleanup()
+        if drain_runner is not None:
+            await drain_runner.cleanup()
         await verifier.stop()
 
 
