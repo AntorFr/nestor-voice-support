@@ -1,12 +1,12 @@
 # Status — nestor-voice-support
 > MàJ : 2026-12-04
 
-**État :** fork de l'appli Voice Support (OHF-Voice/app-voice-support), créé le 2026-12-04 pour remplacer l'ancien détecteur Nestor côté serveur. Le juge Nestor est codé : il fait tourner le modèle microWakeWord avec la règle de l'appareil (option A : même modèle et même règle que le détecteur actuel, parité vérifiée score par score). Il s'ajoute à l'annonce des mots personnalisés, à l'enregistrement de leur fenêtre audio et à l'API de récupération, qui permet aussi de changer le modèle. Une image ne se construit que sur un tag (ou à la demande), jamais à chaque push sur `main`.
+**État :** `v0.1.1` publiée et déployée sur le cluster de la maison, à côté de l'ancien détecteur Nestor (la construction de `v0.1.0` avait échoué : Debian a déjà un groupe `voice`). Le juge Nestor tourne avec le même modèle et la même règle que les satellites (0,97 sur 5 scores, parité vérifiée score par score), et Okay Nabu, Hey Jarvis et Hey Mycroft sont vérifiés par la partie officielle. Joignable depuis HA, API de récupération protégée par un jeton. HA n'y est pas encore branché.
 
 **Prochaines étapes :**
-- [ ] Taguer `v0.1.0`, la version avec le juge. La construction de l'image n'est vérifiée qu'à ce moment-là
-- [ ] Plus tard (option B) : mesurer un juge par reconnaissance vocale en français sur les vrais enregistrements, avant toute bascule
-- [ ] Déployer à côté de l'ancien détecteur et brancher HA (fonction Labs + intégration Voice support). L'API de récupération doit être joignable depuis le lab d'entraînement, avec un jeton
-- [ ] Dans le dépôt d'entraînement : script de rapatriement, et scripts de tri adaptés au rangement par satellite
-- [ ] Une fois ESPHome 2026.12 stable, adapter les satellites : option `wake_word_audio:` (2 s, comme les anciens enregistrements), seuil Nestor abaissé à 0,5 quand l’appli juge (comme la capture fantôme d’aujourd’hui), et changements de la bêta officielle du Voice. Tester sur un satellite d'abord
+- [ ] Brancher HA : fonction Labs « Next-generation voice » + intégration Voice support vers le service interne (change la fin de commande des satellites qui détectent déjà sur l'appareil : à décider)
+- [ ] Dans le dépôt d'entraînement : script de rapatriement (port-forward + jeton), et scripts de tri adaptés au rangement par satellite
+- [ ] Une fois ESPHome 2026.12 stable, adapter les satellites : option `wake_word_audio:` (2 s, comme les anciens enregistrements), seuil Nestor abaissé à 0,5 quand l'appli juge (comme la capture fantôme d'aujourd'hui), et changements de la bêta officielle du Voice. Tester sur un satellite d'abord
 - [ ] Passer les satellites en détection locale, puis retirer l'ancien détecteur
+- [ ] Plus tard (option B) : mesurer un juge par reconnaissance vocale en français sur les vrais enregistrements, avant toute bascule
+- [ ] `/info` annonce la version 0.1.0 de l'original (`voice/__init__.py`) : la faire suivre le tag
