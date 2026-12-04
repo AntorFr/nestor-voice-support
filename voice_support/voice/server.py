@@ -210,6 +210,7 @@ async def _keep(capture: CaptureStore, run: _Run) -> None:
         outcome=run.outcome or "undecided",
         reason=run.outcome_reason,
         pcm=run.audio.data(),
+        judge=None if run.verdict is None else run.verdict.detail or None,
     )
     try:
         await asyncio.to_thread(capture.save, clip)
@@ -238,6 +239,8 @@ class _Run:
         """What Home Assistant was told of the wake word: ``accepted`` or
         ``rejected``; None until it was told."""
         self.outcome_reason: str | None = None
+        self.verdict: Verdict | None = None
+        """The verifier's own verdict, when it gave one."""
 
     def begin(self, start: RunStart) -> None:
         if self.start is not None:
@@ -367,6 +370,7 @@ class _Run:
                 wake_word_audio_ms=start.wake_word_audio_ms,
             )
             verdict = await self._judge_unless_decided(utterance, key, request)
+            self.verdict = verdict
             if verdict is None:
                 # Another satellite answers, or refused it for all, while
                 # this one was still being verified.

@@ -23,6 +23,7 @@ from aiohttp import web
 from . import NAME, __version__, drain, vad
 from .capture import CaptureStore
 from .custom import CompositeVerifier, CustomVerifier, parse_wake_words
+from .micro import DEFAULT_EXTRA_MS, Manifest, MicroModel, MicroVerifier, ModelError
 from .downloads import default_models_dir, ensure_model
 from .mdns import Advertiser
 from .server import build_app
@@ -34,8 +35,8 @@ DEFAULT_PORT = 10900
 DEFAULT_DRAIN_PORT = 8788
 
 WAKE_WORD_SEPARATOR = ";"
-"""Between phrases in ``CUSTOM_WAKE_WORDS``: a phrase may hold a comma or a
-slash ("Ok Nestor / Dis Nestor"), not this."""
+"""Between phrases in ``CUSTOM_WAKE_WORDS`` and paths in ``JUDGE_MODELS``: a
+phrase may hold a comma or a slash ("Ok Nestor / Dis Nestor"), not this."""
 
 _DIR = Path(__file__).parent.parent
 
@@ -106,12 +107,45 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--judge-model",
+        action="append",
+        default=_split(os.environ.get("JUDGE_MODELS")),
+        metavar="MANIFEST",
+        help=(
+            "A microWakeWord manifest (the JSON ESPHome reads, its TFLite"
+            " beside it) whose wake word is verified with that model and the"
+            " manifest's cutoff and window. Repeatable; JUDGE_MODELS holds"
+            f" several, separated by '{WAKE_WORD_SEPARATOR}'"
+        ),
+    )
+    parser.add_argument(
+        "--judge-cutoff",
+        type=float,
+        default=_float(os.environ.get("JUDGE_CUTOFF")),
+        help="Overrides every judge manifest's probability_cutoff (env JUDGE_CUTOFF)",
+    )
+    parser.add_argument(
+        "--judge-window",
+        type=int,
+        default=_int(os.environ.get("JUDGE_WINDOW")),
+        help="Overrides every judge manifest's sliding_window_size (env JUDGE_WINDOW)",
+    )
+    parser.add_argument(
+        "--judge-extra-ms",
+        type=int,
+        default=int(os.environ.get("JUDGE_EXTRA_MS", str(DEFAULT_EXTRA_MS))),
+        help=(
+            "How far past the detection a judge looks before refusing, in ms"
+            f" (env JUDGE_EXTRA_MS, default {DEFAULT_EXTRA_MS})"
+        ),
+    )
+    parser.add_argument(
         "--captures-dir",
         default=os.environ.get("CAPTURES_DIR"),
         help=(
-            "Keep the wake word audio of the custom wake words here, and"
-            " serve it on the drain port (env CAPTURES_DIR). Unset: nothing"
-            " is kept"
+            "Keep the wake word audio of the custom and judged wake words"
+            " here, and serve it on the drain port (env CAPTURES_DIR). Unset:"
+            " nothing is kept"
         ),
     )
     parser.add_argument(
@@ -128,7 +162,8 @@ def main() -> None:
         type=int,
         default=int(os.environ.get("DRAIN_PORT", str(DEFAULT_DRAIN_PORT))),
         help=(
-            "Port of the API that hands the kept audio over and deletes it"
+            "Port of the API that hands the kept audio over and deletes it,"
+            " and replaces a judge's model"
             f" (env DRAIN_PORT, default {DEFAULT_DRAIN_PORT}). Its token, if"
             " any, is read from DRAIN_TOKEN"
         ),
@@ -150,6 +185,26 @@ def _split(value: str | None) -> list[str]:
     return [part.strip() for part in value.split(WAKE_WORD_SEPARATOR) if part.strip()]
 
 
+def _float(value: str | None) -> float | None:
+    return float(value) if value else None
+
+
+def _int(value: str | None) -> int | None:
+    return int(value) if value else None
+
+
+def _judges(args: argparse.Namespace) -> MicroVerifier | None:
+    models: list[MicroModel] = []
+    for path in args.judge_model:
+        try:
+            manifest = Manifest.load(Path(path), args.judge_cutoff, args.judge_window)
+        except ModelError:
+            _LOGGER.exception("Cannot use %s; its wake word will not be announced", path)
+            continue
+        models.append(MicroModel(manifest))
+    return MicroVerifier(models, extra_ms=args.judge_extra_ms) if models else None
+
+
 async def _run(args: argparse.Namespace) -> None:
     verifier = load_verifier(
         Path(args.wake_config) if args.wake_config else None,
@@ -157,8 +212,15 @@ async def _run(args: argparse.Namespace) -> None:
         split=args.split,
     )
     custom_words = [] if args.build_graphs else parse_wake_words(args.custom_wake_word)
-    if custom_words:
-        verifier = CompositeVerifier([verifier, CustomVerifier(custom_words)])
+    judges = None if args.build_graphs else _judges(args)
+    if judges is not None or custom_words:
+        # The first that knows a wake word answers for it: a judged wake word
+        # is judged even if it is listed as a custom one too.
+        verifier = CompositeVerifier(
+            [verifier]
+            + ([judges] if judges is not None else [])
+            + ([CustomVerifier(custom_words)] if custom_words else [])
+        )
     try:
         await verifier.start()
     except Exception:  # pylint: disable=broad-except
@@ -183,27 +245,25 @@ async def _run(args: argparse.Namespace) -> None:
     vad.preload()
     _LOGGER.debug("Detectors ready in %.0f ms", (time.monotonic() - began) * 1000)
 
+    # Only what loaded is judged, kept, and offered for replacement.
+    judged = judges.models if judges is not None else []
+    kept = [w.id for w in custom_words] + [m.wake_word.id for m in judged]
     capture = None
+    if args.captures_dir and kept:
+        capture = CaptureStore(Path(args.captures_dir), kept, tail_ms=args.capture_tail_ms)
+        _LOGGER.info("Keeping the wake word audio of %s in %s", ", ".join(kept), capture.root)
+    elif args.captures_dir:
+        _LOGGER.warning("CAPTURES_DIR is set but no custom wake word is: nothing is kept")
+
     drain_runner = None
-    if args.captures_dir and custom_words:
-        capture = CaptureStore(
-            Path(args.captures_dir),
-            [w.id for w in custom_words],
-            tail_ms=args.capture_tail_ms,
-        )
+    if (capture is not None) or judged:
         drain_runner = await drain.start(
-            capture.root,
+            capture.root if capture is not None else None,
             args.host,
             args.drain_port,
             os.environ.get("DRAIN_TOKEN") or None,
+            judged,
         )
-        _LOGGER.info(
-            "Keeping the wake word audio of %s in %s",
-            ", ".join(w.id for w in custom_words),
-            capture.root,
-        )
-    elif args.captures_dir:
-        _LOGGER.warning("CAPTURES_DIR is set but no custom wake word is: nothing is kept")
 
     app = build_app(verifier, NAME, __version__, capture=capture)
     runner = web.AppRunner(app, access_log=None)

@@ -32,6 +32,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from .protocol import (
     SAMPLE_CHANNELS,
@@ -68,6 +69,9 @@ class Capture:
 
     reason: str | None
     pcm: bytes
+    judge: dict[str, Any] | None = None
+    """What the verifier measured, when one judged it (scores, cutoff,
+    model): what a triage needs to see where the rule fell."""
 
 
 def device_name(satellite_id: str | None) -> str:
@@ -149,6 +153,7 @@ class CaptureStore:
             "tail_ms": self.tail_ms,
             "outcome": capture.outcome,
             "reason": capture.reason,
+            "judge": capture.judge,
         }
         wav_path.with_suffix(".json").write_text(json.dumps(meta, indent=2))
         with self._index_lock, open(self.index, "a", encoding="utf-8") as index:

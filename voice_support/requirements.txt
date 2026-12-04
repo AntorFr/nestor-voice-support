@@ -5,3 +5,6 @@ pymicro-vad>=2,<3
 pysilero-vad>=3.4.1,<4
 pyyaml
 zeroconf
+# The microWakeWord judge (voice/micro.py): features and the TFLite runtime.
+pymicro-features>=2,<3
+ai-edge-litert>=2.3,<3

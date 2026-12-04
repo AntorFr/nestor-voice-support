@@ -9,7 +9,8 @@ Home Assistant asks a satellite for the audio from just before it woke up
 only when the app announces *every* wake word active on that satellite. The
 upstream app announces Okay Nabu, Hey Jarvis and Hey Mycroft, in English, so
 a satellite running a custom model is left alone. This fork announces the
-custom ones too, and keeps their audio to train the next model on.
+custom ones too, judges them with their own model, and keeps their audio to
+train the next model on.
 
 - [voice_support/README.md](voice_support/README.md) — how the app works, and the measurements behind it
 - [voice_support/PROTOCOL.md](voice_support/PROTOCOL.md) — what Home Assistant and the app say to each other
@@ -17,17 +18,26 @@ custom ones too, and keeps their audio to train the next model on.
 
 ## What the fork adds
 
-- **Custom wake words**, named by the phrase the satellite reports (the
-  `wake_word` of its model manifest). They are announced in `/info` and
-  accepted as the satellite reported them: there is no judge for them yet.
-  Their runs still go through arbitration (of several satellites that heard
+- **A microWakeWord judge** (`voice/micro.py`). Given the manifest ESPHome
+  reads for a model (`type: micro`, the TFLite file beside it), the app
+  announces that manifest's `wake_word` and verifies each detection by
+  running the model over the window the satellite sent, with the device's
+  rule: the running mean of the last `sliding_window_size` scores reaching
+  `probability_cutoff`. A satellite can then detect at a lower cutoff and
+  leave the final word to the app, which applies the stricter one. Before
+  refusing, the judge listens 300 ms past the detection, since a lower
+  cutoff fires earlier in the word.
+- **Custom wake words without a judge**, named by the phrase the satellite
+  reports. They are announced and accepted as the satellite reported them.
+- Both kinds still go through arbitration (of several satellites that heard
   it, the clearest answers) and endpointing.
 - **Capture** of their wake word audio: the window the satellite fired on,
   16 kHz 16-bit mono WAV, with a JSON sidecar saying what became of the
-  detection (`accepted`, `rejected` and why). Stock wake words are never
-  kept.
+  detection (`accepted`, `rejected` and why, and the judge's scores). Stock
+  wake words are never kept.
 - A **drain API**, on a port of its own, to pull the clips and delete them
-  once received (`voice_support/voice/drain.py` documents the routes).
+  once received, and to replace a judge's model without a restart
+  (`voice_support/voice/drain.py` documents the routes).
 - A **non-root** standalone image, published to
   `ghcr.io/antorfr/nestor-voice-support`.
 
@@ -38,19 +48,30 @@ exactly as upstream verifies them.
 
 | Option | Environment | Default | |
 |---|---|---|---|
-| `--custom-wake-word PHRASE` | `CUSTOM_WAKE_WORDS` | none | Repeatable; the variable holds several, separated by `;` |
+| `--judge-model MANIFEST` | `JUDGE_MODELS` | none | A microWakeWord manifest, its model beside it. Repeatable; the variable holds several, separated by `;` |
+| `--judge-cutoff P` | `JUDGE_CUTOFF` | the manifest's | Overrides `probability_cutoff` for every judge |
+| `--judge-window N` | `JUDGE_WINDOW` | the manifest's | Overrides `sliding_window_size` for every judge |
+| `--judge-extra-ms MS` | `JUDGE_EXTRA_MS` | `300` | How far past the detection a judge listens before refusing |
+| `--custom-wake-word PHRASE` | `CUSTOM_WAKE_WORDS` | none | Announced and accepted unjudged. Repeatable; separated by `;` |
 | `--captures-dir DIR` | `CAPTURES_DIR` | unset: nothing kept | Where clips are written, and what the drain API serves |
 | `--capture-tail-ms MS` | `CAPTURE_TAIL_MS` | `0` | Audio kept past the detection |
-| `--drain-port PORT` | `DRAIN_PORT` | `8788` | Served only when clips are kept |
+| `--drain-port PORT` | `DRAIN_PORT` | `8788` | Served when clips are kept or a judge is loaded |
 | — | `DRAIN_TOKEN` | none | Bearer token the drain API requires; environment only, so it never shows in a process list |
 
-The phrase must be spelled as the satellite reports it; case, spaces, dashes
-and punctuation do not matter (`Ok Nestor / Dis Nestor` is announced as
-`ok_nestor__dis_nestor`).
+A custom phrase must be spelled as the satellite reports it; case, spaces,
+dashes and punctuation do not matter (`Ok Nestor / Dis Nestor` is announced
+as `ok_nestor__dis_nestor`). A judge takes it from its manifest, so giving it
+the manifest the satellites are built with keeps the two in step. A judge
+whose model does not load is left out and its wake word not announced:
+satellites then detect as they would without the app.
+
+⚠️ A satellite that lowers its cutoff when the app asks for wake word audio
+relies on the app to refuse what that lets through. Give such a satellite's
+wake word a judge: announced without one, every detection is accepted.
 
 ```sh
 docker run -d -p 10900:10900 -p 8788:8788 -v voice-data:/data \
-  -e CUSTOM_WAKE_WORDS="Ok Nestor / Dis Nestor" \
+  -e JUDGE_MODELS=/data/model/nestor.json \
   -e CAPTURES_DIR=/data/captures -e DRAIN_TOKEN=change-me \
   ghcr.io/antorfr/nestor-voice-support:latest --no-mdns
 ```
@@ -68,7 +89,8 @@ port Home Assistant uses carries microphone audio unencrypted: keep it on a
 trusted network, as upstream says.
 
 This repository holds no recordings, no models and no addresses, and must
-not: clips, models and deployment settings live outside it.
+not: clips, models and deployment settings live outside it. The tests that
+need a real model run only when `MICRO_TEST_MANIFEST` names one.
 
 ## Releases
 
@@ -81,8 +103,8 @@ not: clips, models and deployment settings live outside it.
 
 ## Keeping up with upstream
 
-The fork's changes are new files (`custom.py`, `capture.py`, `drain.py` and
-their tests) and small hooks in `server.py`, `__main__.py` and the
+The fork's changes are new files (`micro.py`, `custom.py`, `capture.py`,
+`drain.py` and their tests) and small hooks in `server.py`, `__main__.py` and the
 `Dockerfile`, so that rebasing stays cheap:
 
 ```sh
