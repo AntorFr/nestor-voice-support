@@ -141,13 +141,14 @@ RUN \
         ldd voice/kaldi/decoderd/verify_decoderd > /dev/null; \
     fi
 
-# Not root. uid 1000 is what the pods that run it expect; var/ is where the
+# Not root. uid 1000 is what the pods that run it expect (Debian already has
+# a "voice" group, hence the name); var/ is where the
 # CTC model is downloaded when no /data volume is mounted.
 RUN \
     useradd --uid 1000 --user-group --no-create-home \
-        --home-dir /usr/src/voice --shell /usr/sbin/nologin voice \
-    && chown -R voice:voice var
-USER voice
+        --home-dir /usr/src/voice --shell /usr/sbin/nologin voicesupport \
+    && chown -R voicesupport:voicesupport var
+USER voicesupport
 
 # 10900: Home Assistant. 8788: the drain API, served only when captures
 # are kept (--captures-dir).
