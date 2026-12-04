@@ -141,7 +141,17 @@ RUN \
         ldd voice/kaldi/decoderd/verify_decoderd > /dev/null; \
     fi
 
-EXPOSE 10900
+# Not root. uid 1000 is what the pods that run it expect; var/ is where the
+# CTC model is downloaded when no /data volume is mounted.
+RUN \
+    useradd --uid 1000 --user-group --no-create-home \
+        --home-dir /usr/src/voice --shell /usr/sbin/nologin voice \
+    && chown -R voice:voice var
+USER voice
+
+# 10900: Home Assistant. 8788: the drain API, served only when captures
+# are kept (--captures-dir).
+EXPOSE 10900 8788
 HEALTHCHECK --start-period=2m \
     CMD curl -sf http://127.0.0.1:10900/health > /dev/null || exit 1
 
